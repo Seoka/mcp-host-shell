@@ -1,0 +1,68 @@
+# Checks what GitHub rulesets cannot (see .github/rulesets/README.md):
+#  - which branch may be merged into main or develop,
+#  - that release/* and feature/* are based on develop (not on main).
+# (main -> develop is done by sync-develop.yaml after every green build on main.)
+name: Git flow
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Git flow check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Source and target branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          echo "PR: $HEAD_REF -> $BASE_REF"
+          case "$BASE_REF" in
+            main)
+              case "$HEAD_REF" in
+                release/*|hotfix/*) ;;
+                *) echo "::error::Only release/* or hotfix/* may be merged into main (not $HEAD_REF)."; exit 1 ;;
+              esac
+              # main is what gets released: no develop suffix in the version
+              python3 tools/version.py check-release || { echo "::error::Release to main with a develop version."; exit 1; } ;;
+            develop)
+              case "$HEAD_REF" in
+                feature/*|release/*|hotfix/*|claude/*|dependabot/*) ;;
+                *) echo "::error::Only feature/*, release/*, hotfix/* (and claude/*, dependabot/*) may be merged into develop, not $HEAD_REF."; exit 1 ;;
+              esac ;;
+          esac
+
+          # Way back: a release/* or hotfix/* that is already in main may go to develop.
+          case "$HEAD_REF" in
+            release/*|hotfix/*)
+              if [ "$BASE_REF" = develop ] && git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+                echo "Way back of $HEAD_REF (already in main) to develop."
+                exit 0
+              fi ;;
+          esac
+
+          # release/* and feature/* must be based on develop: no commits that are only in main.
+          case "$HEAD_REF" in
+            release/*|feature/*)
+              only_main="$(git rev-list origin/main ^origin/develop)"
+              foreign=""
+              for c in $only_main; do
+                if git merge-base --is-ancestor "$c" "$HEAD_SHA"; then foreign="$foreign $c"; fi
+              done
+              if [ -n "$foreign" ]; then
+                echo "::error::$HEAD_REF contains commits that are only in main ($foreign). Branch release/* and feature/* off develop."
+                exit 1
+              fi ;;
+          esac
+          echo "Git flow OK."

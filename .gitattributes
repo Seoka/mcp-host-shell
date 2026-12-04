@@ -1,0 +1,4 @@
+# CHANGELOG/RELEASE_NOTES: keep entries of main (release/hotfix) and develop ("Unreleased") on
+# merge instead of a conflict (sync-develop.yaml; the develop guard uses the same rule).
+CHANGELOG.md merge=union
+RELEASE_NOTES.md merge=union
