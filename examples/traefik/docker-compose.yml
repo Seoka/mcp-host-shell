@@ -1,0 +1,33 @@
+# Minimal Traefik v3 for mcp-host-shell (adapt to your setup).
+#   docker network create traefik
+#   ACME_EMAIL=you@example.com docker compose up -d
+services:
+  traefik:
+    image: traefik:v3.8
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=traefik
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?}
+      - --certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json
+      - --certificatesresolvers.letsencrypt.acme.tlschallenge=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # For production, prefer a docker-socket-proxy instead of the raw socket.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./acme:/acme
+    networks:
+      - traefik
+
+networks:
+  traefik:
+    external: true

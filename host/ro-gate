@@ -1,0 +1,61 @@
+#!/bin/bash
+# ro-gate: forced command for the read-only SSH key of mcp-host-shell.
+#   authorized_keys:  restrict,from="<subnet>",command="/usr/local/bin/ro-gate" ssh-ed25519 AAAA... mcp-ro
+#
+# Runs $SSH_ORIGINAL_COMMAND inside a transient read-only systemd sandbox:
+# - ProtectSystem=strict + ProtectHome=read-only: whole file system read-only
+#   (only a private /tmp is writable via PrivateTmp); writes fail with "read-only file system"
+# - only CAP_DAC_READ_SEARCH, no CAP_SYS_ADMIN: may read everything, cannot write or remount
+# - InaccessiblePaths: every path listed in the config file is invisible (SSH keys, .env files,
+#   ACME certificates, password stores, ...)
+# - IPAddressAllow=localhost only: no exfiltration over the network; docker is reachable only
+#   through the read-only socket proxy on 127.0.0.1
+# - RuntimeMaxSec: hard timeout
+#
+# Config: /etc/mcp-host-shell/ro-gate.conf (override with RO_GATE_CONF)
+#   one absolute path per line; '#' starts a comment. Missing paths are ignored.
+#   Optional settings in the same file:  @docker_host=tcp://127.0.0.1:2377   @max_runtime=300
+set -u
+CONF=${RO_GATE_CONF:-/etc/mcp-host-shell/ro-gate.conf}
+cmd=${SSH_ORIGINAL_COMMAND:-}
+if [ -z "$cmd" ]; then
+  echo "ro-gate: no command given" >&2
+  exit 1
+fi
+
+docker_host=tcp://127.0.0.1:2377
+max_runtime=300
+hidden=()
+if [ -r "$CONF" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -z "$line" ] && continue
+    case "$line" in
+      @docker_host=*) docker_host=${line#@docker_host=} ;;
+      @max_runtime=*) max_runtime=${line#@max_runtime=} ;;
+      /*) [[ "$line" == *[[:space:]]* ]] && { echo "ro-gate: path with spaces not supported: $line" >&2; exit 1; }
+          hidden+=("-$line") ;;
+      *) echo "ro-gate: ignoring invalid line in $CONF: $line" >&2 ;;
+    esac
+  done < "$CONF"
+else
+  echo "ro-gate: config $CONF not readable - refusing to run without hidden paths" >&2
+  exit 1
+fi
+# root's SSH keys are always hidden
+hidden+=("-/root/.ssh")
+
+exec systemd-run --pipe --wait --collect --quiet \
+  -p ProtectSystem=strict \
+  -p ProtectHome=read-only \
+  -p PrivateTmp=yes \
+  -p NoNewPrivileges=yes \
+  -p CapabilityBoundingSet=CAP_DAC_READ_SEARCH \
+  -p AmbientCapabilities=CAP_DAC_READ_SEARCH \
+  -p "RuntimeMaxSec=$max_runtime" \
+  -p IPAddressDeny=any \
+  -p IPAddressAllow=localhost \
+  -p "InaccessiblePaths=${hidden[*]}" \
+  --setenv="DOCKER_HOST=$docker_host" \
+  /bin/bash -c "$cmd"

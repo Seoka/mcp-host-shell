@@ -1,0 +1,369 @@
+#!/bin/bash
+# mcp-guard: dead-man switch for changes made through the mcp-host-shell MCP server.
+#
+# Why: an AI agent with root access can break the very path it is reached through (reverse proxy,
+# firewall, DNS, SSH). Then nobody can repair anything remotely. mcp-guard undoes such changes.
+#
+# How it works:
+# - Every write tool of the MCP server (run_command, write_file, edit_file) calls
+#   "mcp-guard begin" before and "mcp-guard end" after. On the first change after a confirmed
+#   good state a snapshot is taken (tracked config files + container state) and a "change set"
+#   is opened.
+# - The systemd timer mcp-guard.timer runs "mcp-guard check" every minute. It checks whether the
+#   MCP server is reachable from outside through the reverse proxy (public IP, real router chain;
+#   /guard-health in the MCP server also checks SSH back to the host).
+#   * reachable and no write for QUIET_SECS -> change set is considered good and closed
+#   * FAIL_LIMIT failed checks in a row while a change set is open
+#     -> roll back to the snapshot (restore changed files, stop new containers,
+#        "docker compose up -d" in affected stacks), log to LOG_DIR
+# - A rollback never deletes volumes, containers or files: containers are only stopped,
+#   overwritten files are kept as <file>.bak-<date>-mcp-guard.
+#
+# Commands: begin <timeout> <label> | end <id> | check | status | rollback [--dry-run]
+#           pause <minutes> | resume | confirm (mark the open change set as good)
+#
+# Config: /etc/mcp-host-shell/mcp-guard.conf (override with MCP_GUARD_CONF), a bash file.
+set -u
+umask 077
+export LC_ALL=C
+
+# ---- defaults (override in the config file) ----
+STATE=/var/lib/mcp-guard
+LOG_DIR=/var/log/mcp-guard
+FAIL_LIMIT=5          # failed one-minute checks in a row before a rollback
+QUIET_SECS=180        # seconds without writes before a state counts as good
+KEEP_SNAPSHOTS=30
+# .env of the MCP stack: MCP_HOSTNAME and MCP_SECRET_PATH are read from it
+MCP_ENV_FILE=/opt/mcp-host-shell/.env
+# public IPv4 of this host; empty = detect from the default route
+PUBLIC_IP=
+# containers whose image matches are never stopped (cron jobs, one-shot tools)
+KEEP_IMAGES_RE='^$'
+# files that are snapshotted and restored (only files < 1 MiB, no *.log, no *.bak-*)
+TRACK_PATHS=(
+  /opt/stacks /usr/local/bin /var/spool/cron
+  /etc/systemd/system /etc/ssh /etc/nftables.conf /etc/iptables /etc/docker /etc/wireguard
+  /etc/hosts /etc/resolv.conf /etc/sysctl.d /etc/cron.d /etc/crontab /etc/fstab
+)
+# directory names skipped inside TRACK_PATHS
+PRUNE_NAMES=(node_modules .git __pycache__ target)
+# load "export" lines from root's ~/.bashrc before docker compose (variables used in compose files)
+SOURCE_BASHRC_EXPORTS=1
+# message appended to the notice shown to the agent after a rollback
+NOTICE_EXTRA="Please tell the server owner and find the cause before repeating the same change."
+
+CONF=${MCP_GUARD_CONF:-/etc/mcp-host-shell/mcp-guard.conf}
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+FAIL_LIMIT=${MCP_GUARD_FAIL_LIMIT:-$FAIL_LIMIT}
+QUIET_SECS=${MCP_GUARD_QUIET_SECS:-$QUIET_SECS}
+SELF=$(readlink -f "$0")
+
+mkdir -p "$STATE"/{snapshots,inflight,history}
+exec 9>"$STATE/lock"
+
+now() { date +%s; }
+ts() { date '+%F %T'; }
+glog() { echo "$(ts) $*" >> "$STATE/guard.log"; }
+
+load_env() {
+  if [ "$SOURCE_BASHRC_EXPORTS" = 1 ]; then
+    eval "$(grep -E '^export ' /root/.bashrc 2>/dev/null)"
+  fi
+}
+
+env_value() { # $1 = variable name in MCP_ENV_FILE
+  grep -E "^$1=" "$MCP_ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"'"'"
+}
+
+list_files() {
+  local p=() x prune=()
+  for x in "${TRACK_PATHS[@]}"; do [ -e "$x" ] && p+=("$x"); done
+  [ ${#p[@]} = 0 ] && return 0
+  for x in "${PRUNE_NAMES[@]}"; do prune+=(-o -name "$x"); done
+  find "${p[@]}" \( -path "$STATE" "${prune[@]}" \) -prune \
+    -o -type f -size -1024k ! -name '*.log' ! -name '*.bak-*' -print 2>/dev/null | sort
+}
+
+containers_json() {
+  local ids
+  ids=$(docker ps -aq --no-trunc)
+  [ -z "$ids" ] && { echo '[]'; return; }
+  # shellcheck disable=SC2086
+  docker inspect $ids | jq '[.[] | {id: .Id, name: (.Name|ltrimstr("/")), running: .State.Running, created: .Created,
+    image: .Image, imagename: .Config.Image,
+    project: (.Config.Labels["com.docker.compose.project"] // ""), service: (.Config.Labels["com.docker.compose.service"] // ""),
+    wd: (.Config.Labels["com.docker.compose.project.working_dir"] // "")}]'
+}
+
+# Signature of the package manager logs: if packages were installed since the snapshot,
+# /etc is not restored (it would mix old configs with new package versions).
+pkg_sig() {
+  local f
+  for f in /var/log/pacman.log /var/log/dpkg.log /var/log/dnf.rpm.log /var/log/dnf5.log /var/log/zypp/history /var/log/apk.log; do
+    [ -e "$f" ] && stat -c '%n %s %Y' "$f"
+  done
+}
+
+snapshot() {
+  local id dir
+  id=$(date +%Y%m%d-%H%M%S)
+  dir="$STATE/snapshots/$id"
+  mkdir -p "$dir"
+  list_files > "$dir/files.list"
+  tr '\n' '\0' < "$dir/files.list" | xargs -0 -r sha256sum > "$dir/manifest.sha256" 2>/dev/null
+  tar -cpf "$dir/files.tar" --absolute-names -T "$dir/files.list" 2>/dev/null
+  containers_json > "$dir/containers.json"
+  { echo "created=$(now)"; echo "pkg=$(pkg_sig | sha256sum | cut -d' ' -f1)"; } > "$dir/meta"
+  find "$STATE/snapshots" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP_SNAPSHOTS" | xargs -r rm -rf
+  echo "$dir"
+}
+
+changeset_open() { [ -f "$STATE/changeset" ]; }
+
+active_inflight() {
+  local n=0 f t
+  t=$(now)
+  for f in "$STATE"/inflight/*; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" -gt "$t" ] 2>/dev/null; then n=$((n+1)); else rm -f "$f"; fi
+  done
+  echo $n
+}
+
+close_changeset() { # $1 = reason
+  changeset_open || return 0
+  local snap
+  snap=$(grep '^snapshot=' "$STATE/changeset" | cut -d= -f2-)
+  { cat "$STATE/changeset"; echo "closed=$(now) ($1)"; echo "--- journal ---"; cat "$STATE/journal" 2>/dev/null; } \
+    > "$STATE/history/$(date +%Y%m%d-%H%M%S)-$1"
+  rm -f "$STATE/changeset" "$STATE/journal"
+  find "$STATE/history" -mindepth 1 -maxdepth 1 -type f | sort | head -n -200 | xargs -r rm -f
+  glog "change set closed ($1), snapshot $snap"
+}
+
+cmd_begin() { # timeout label
+  local timeout=${1:-120} label=${2:-?} id
+  flock 9
+  if [ -f "$STATE/notice" ]; then
+    { echo "### mcp-guard NOTICE ###"; cat "$STATE/notice"; echo "########################"; } >&2
+    mv "$STATE/notice" "$STATE/notice.shown-$(date +%Y%m%d-%H%M%S)"
+  fi
+  if ! changeset_open; then
+    local snap
+    snap=$(snapshot)
+    { echo "opened=$(now)"; echo "snapshot=$snap"; } > "$STATE/changeset"
+    glog "change set opened, snapshot $snap"
+  fi
+  echo "$(ts) $label" | tr '\n' ' ' | cut -c1-2000 >> "$STATE/journal"
+  now > "$STATE/last-write"
+  id="$(now)-$$-$RANDOM"
+  echo $(( $(now) + timeout + 30 )) > "$STATE/inflight/$id"
+  echo "$id"
+}
+
+cmd_end() {
+  flock 9
+  [ -n "${1:-}" ] && rm -f "$STATE/inflight/$1"
+  now > "$STATE/last-write"
+}
+
+probe() { # 0 = reachable; prints a description
+  local secret host pubip body code
+  secret=$(env_value MCP_SECRET_PATH)
+  host=$(env_value MCP_HOSTNAME)
+  if [ -z "$secret" ] || [ -z "$host" ]; then echo "MCP_SECRET_PATH/MCP_HOSTNAME not found in $MCP_ENV_FILE"; return 1; fi
+  pubip=${PUBLIC_IP:-$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \K\S+')}
+  body=$(curl -sS --max-time 20 -o - -w '\n%{http_code}' --resolve "$host:443:$pubip" \
+    "https://$host/$secret/guard-health" 2>&1)
+  code=$(tail -1 <<<"$body"); body=$(head -n -1 <<<"$body" | head -c 200 | tr '\n' ' ')
+  if [ "$code" = 200 ] && [[ "$body" == ok* ]]; then echo "ok"; return 0; fi
+  echo "HTTP $code ${body//$secret/<secret>}"
+  return 1
+}
+
+cmd_check() {
+  flock 9
+  local fails res paused='' rc
+  if [ -f "$STATE/pause-until" ] && [ "$(cat "$STATE/pause-until")" -gt "$(now)" ]; then
+    paused=1
+  fi
+  if [ -n "${MCP_GUARD_TEST_FAIL:-}" ]; then res="test failure (MCP_GUARD_TEST_FAIL)"; rc=1; else res=$(probe); rc=$?; fi
+  if [ $rc = 0 ]; then
+    fails=$(cat "$STATE/fails" 2>/dev/null || echo 0)
+    [ "$fails" -gt 0 ] && glog "reachable again after $fails failed check(s)"
+    echo 0 > "$STATE/fails"
+    now > "$STATE/last-ok"
+    if changeset_open && [ "$(active_inflight)" = 0 ] && \
+       [ $(( $(now) - $(cat "$STATE/last-write" 2>/dev/null || echo 0) )) -ge "$QUIET_SECS" ]; then
+      close_changeset ok
+    fi
+    return 0
+  fi
+  fails=$(( $(cat "$STATE/fails" 2>/dev/null || echo 0) + 1 ))
+  echo $fails > "$STATE/fails"
+  glog "NOT reachable ($fails/$FAIL_LIMIT): $res"
+  if [ -n "$paused" ]; then glog "paused until $(date -d @"$(cat "$STATE/pause-until")" '+%F %T'), no rollback"; return 0; fi
+  changeset_open || return 0
+  if [ "$(active_inflight)" != 0 ]; then glog "MCP command still running, rollback waits"; return 0; fi
+  [ "$fails" -ge "$FAIL_LIMIT" ] || return 0
+  do_rollback live "$res"
+}
+
+compose_dir_of() { # nearest parent directory of $1 that holds a compose file
+  local d f
+  d=$(dirname "$1")
+  while [ "$d" != / ] && [ -n "$d" ]; do
+    for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+      [ -f "$d/$f" ] && { echo "$d"; return 0; }
+    done
+    d=$(dirname "$d")
+  done
+  return 1
+}
+
+compose_file_in() {
+  local f
+  for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+    [ -f "$1/$f" ] && { echo "$1/$f"; return 0; }
+  done
+  return 1
+}
+
+do_rollback() { # mode(live|dry) reason   (caller holds the lock)
+  local mode=$1 reason=${2:-} snap T log day changed=() stacks=() p cur sd
+  load_env
+  if ! changeset_open; then echo "No open change set - nothing to roll back."; return 0; fi
+  snap=$(grep '^snapshot=' "$STATE/changeset" | cut -d= -f2-)
+  day=$(date +%F)
+  if [ "$mode" = live ]; then
+    mkdir -p "$LOG_DIR"; log="$LOG_DIR/rollback-$day-$(date +%H%M%S).log"
+  else
+    log=/dev/stdout
+  fi
+  {
+  echo "=== mcp-guard rollback ($mode) $(ts) ==="
+  echo "Reason: $reason"
+  echo "Snapshot: $snap"
+  echo "--- MCP commands since the snapshot ---"; cat "$STATE/journal" 2>/dev/null
+  T=$(mktemp -d); tar -xpf "$snap/files.tar" -C "$T" 2>/dev/null
+  local skip_etc=
+  if [ "$(grep '^pkg=' "$snap/meta" | cut -d= -f2-)" != "$(pkg_sig | sha256sum | cut -d' ' -f1)" ]; then
+    skip_etc=1; echo "package manager ran since then -> /etc is NOT restored"
+  fi
+  echo "--- files ---"
+  while read -r sum path; do
+    [ -n "$skip_etc" ] && [[ "$path" == /etc/* ]] && continue
+    cur=$(sha256sum "$path" 2>/dev/null | cut -d' ' -f1)
+    [ "$cur" = "$sum" ] && continue
+    changed+=("$path")
+    if [ -n "$cur" ]; then echo "restore: $path (changed)"; else echo "restore: $path (deleted)"; fi
+    [ "$mode" = live ] || continue
+    if [ -n "$cur" ]; then cp -a "$path" "$path.bak-$day-mcp-guard"; fi
+    mkdir -p "$(dirname "$path")"
+    if [ "$path" = "$SELF" ]; then cp -a "$T$path" "$path.new" && mv -f "$path.new" "$path"
+    elif [ -n "$cur" ]; then cp --preserve=mode,ownership,timestamps "$T$path" "$path"   # in place: keeps the inode (bind mounts)
+    else cp -a "$T$path" "$path"; fi
+  done < "$snap/manifest.sha256"
+  rm -rf "$T"
+  comm -13 "$snap/files.list" <(list_files) | sed 's/^/new since then (left in place): /'
+
+  for p in "${changed[@]}"; do
+    sd=$(compose_dir_of "$p") || continue
+    [[ " ${stacks[*]} " == *" $sd "* ]] || stacks+=("$sd")
+  done
+  local built=("${stacks[@]}")
+
+  echo "--- containers ---"
+  local now_json; now_json=$(containers_json)
+  # stacks whose services were running then and are missing/stopped now
+  while IFS=$'\t' read -r wd; do
+    [ -n "$wd" ] && [[ " ${stacks[*]} " != *" $wd "* ]] && stacks+=("$wd") && echo "stack $wd: service running then is missing/stopped"
+  done < <(jq -r --argjson cur "$now_json" '
+      .[] | select(.running and .project != "" and .wd != "") as $s
+      | select([$cur[] | select(.running and .project == $s.project and .service == $s.service)] | length == 0) | $s.wd' "$snap/containers.json" | sort -u)
+  # plain containers (no compose) that were running then and are stopped now
+  jq -r --argjson cur "$now_json" '.[] | select(.running and .project == "") as $s
+      | ($cur[] | select(.id == $s.id and (.running|not))) | .id + "\t" + .name' "$snap/containers.json" |
+  while IFS=$'\t' read -r id name; do
+    echo "start again: $name"; [ "$mode" = live ] && docker start "$id" >/dev/null
+  done
+  jq -r --argjson cur "$now_json" '.[] | select(.running and .project == "") as $s
+      | select([$cur[] | select(.id == $s.id)] | length == 0) | "GONE (cannot be restored): " + $s.name' "$snap/containers.json"
+
+  local cf b
+  for p in "${stacks[@]}"; do
+    cf=$(compose_file_in "$p") || { echo "stack $p: no compose file, skipped"; continue; }
+    b=; [[ " ${built[*]} " == *" $p "* ]] && grep -q '^\s*build:' "$cf" 2>/dev/null && b=--build
+    echo "docker compose up -d $b in $p"
+    # shellcheck disable=SC2086
+    [ "$mode" = live ] && (cd "$p" && timeout 900 docker compose up -d $b 2>&1 | tail -20)
+  done
+
+  # stop (not remove) containers created since the snapshot
+  local snaptime; snaptime=$(grep '^created=' "$snap/meta" | cut -d= -f2)
+  now_json=$(containers_json)
+  jq -r --argjson s "$(cat "$snap/containers.json")" --arg re "$KEEP_IMAGES_RE" --argjson t "$snaptime" '
+      .[] | select(.running) as $c
+      | select(($c.created | sub("\\.[0-9]+";"") | fromdateiso8601? // 0) >= $t)
+      | select([$s[] | select(.id == $c.id)] | length == 0)
+      | select($c.project == "" or ([$s[] | select(.running and .project == $c.project and .service == $c.service)] | length == 0))
+      | select(($c.imagename | test($re)) | not)
+      | $c.id + "\t" + $c.name + "\t" + $c.imagename' <<<"$now_json" |
+  while IFS=$'\t' read -r id name img; do
+    echo "stop new container: $name ($img)"; [ "$mode" = live ] && docker stop -t 20 "$id" >/dev/null
+  done
+  # image changes are only reported
+  jq -r --argjson cur "$now_json" '.[] | select(.running and .project != "") as $s
+      | ($cur[] | select(.running and .project == $s.project and .service == $s.service and .image != $s.image))
+      | "note: " + .name + " runs a different image than then (" + $s.image[7:19] + " -> " + .image[7:19] + "), not reverted"' \
+      "$snap/containers.json"
+
+  if [ "$mode" = live ]; then
+    echo "--- verification ---"
+    local r
+    for _ in 1 2 3 4 5 6; do sleep 20; if r=$(probe); then break; fi; done
+    echo "MCP reachable: $r"
+  fi
+  echo "=== end $(ts) ==="
+  } >> "$log" 2>&1
+
+  if [ "$mode" = live ]; then
+    chmod 600 "$log"
+    glog "ROLLBACK done, log $log"
+    {
+      if [ "$reason" = manual ]; then echo "At $(ts) a rollback was started by hand (mcp-guard rollback)."
+      else echo "At $(ts) the MCP server was unreachable from outside for $FAIL_LIMIT minutes ($reason)."; fi
+      echo "mcp-guard therefore rolled back the changes since $(date -d @"$(grep '^created=' "$snap/meta" | cut -d= -f2)" '+%F %T')."
+      echo "Log: $log"
+      echo "$NOTICE_EXTRA"
+    } > "$STATE/notice"
+    close_changeset rolledback
+    echo 0 > "$STATE/fails"
+  fi
+}
+
+cmd_status() {
+  echo "check now: $(probe)"
+  echo "failed checks in a row: $(cat "$STATE/fails" 2>/dev/null || echo 0) (rollback at $FAIL_LIMIT)"
+  [ -f "$STATE/last-ok" ] && echo "last reachable: $(date -d @"$(cat "$STATE/last-ok")" '+%F %T')"
+  [ -f "$STATE/pause-until" ] && [ "$(cat "$STATE/pause-until")" -gt "$(now)" ] && echo "PAUSED until $(date -d @"$(cat "$STATE/pause-until")" '+%F %T')"
+  if changeset_open; then
+    echo "open change set since $(date -d @"$(grep '^opened=' "$STATE/changeset" | cut -d= -f2)" '+%F %T'), $(wc -l < "$STATE/journal") command(s), running: $(active_inflight)"
+  else
+    echo "no open change set (last state confirmed)."
+  fi
+  echo "--- last log lines ---"; tail -5 "$STATE/guard.log" 2>/dev/null
+}
+
+case "${1:-}" in
+  begin) shift; cmd_begin "$@" ;;
+  end) shift; cmd_end "$@" ;;
+  check) cmd_check ;;
+  status) cmd_status ;;
+  rollback) flock 9; if [ "${2:-}" = --dry-run ]; then do_rollback dry "dry run"; else do_rollback live "manual"; fi ;;
+  pause) m=${2:-30}; echo $(( $(now) + m*60 )) > "$STATE/pause-until"; glog "paused for $m minutes"; echo "paused until $(date -d "+$m min" '+%F %T')" ;;
+  resume) rm -f "$STATE/pause-until"; glog "pause lifted"; echo "pause lifted" ;;
+  confirm) flock 9; close_changeset confirmed; echo "change set marked as good." ;;
+  *) sed -n '2,26p' "$0"; exit 1 ;;
+esac

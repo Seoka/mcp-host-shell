@@ -1,0 +1,28 @@
+# /etc/mcp-host-shell/mcp-guard.conf  (sourced by bash)
+
+# .env of the MCP stack (MCP_HOSTNAME and MCP_SECRET_PATH are read from it)
+MCP_ENV_FILE=/opt/mcp-host-shell/.env
+
+# Public IPv4 of this host; empty = detect from the default route
+#PUBLIC_IP=203.0.113.10
+
+FAIL_LIMIT=5
+QUIET_SECS=180
+LOG_DIR=/var/log/mcp-guard
+
+# What gets snapshotted and restored. Put your compose stacks, scripts and the
+# config that decides whether the server stays reachable here.
+TRACK_PATHS=(
+  /opt/stacks /opt/mcp-host-shell /usr/local/bin /var/spool/cron
+  /etc/systemd/system /etc/ssh /etc/nftables.conf /etc/iptables /etc/docker /etc/wireguard
+  /etc/hosts /etc/resolv.conf /etc/sysctl.d /etc/cron.d /etc/crontab /etc/fstab
+)
+PRUNE_NAMES=(node_modules .git __pycache__ target)
+
+# Containers from these images are never stopped by a rollback (cron jobs, one-shot tools)
+#KEEP_IMAGES_RE='trivy|curl'
+
+# Set to 0 if your compose files do not need variables exported in /root/.bashrc
+SOURCE_BASHRC_EXPORTS=1
+
+NOTICE_EXTRA="Please tell the server owner and find the cause before repeating the same change."

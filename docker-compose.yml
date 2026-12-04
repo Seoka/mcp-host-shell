@@ -1,0 +1,95 @@
+# mcp-host-shell behind Traefik v3.
+# All site-specific values come from .env (see .env.example). Nothing in this file is secret.
+services:
+  mcp:
+    build: ./server
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - proxy
+      - host_ssh
+    extra_hosts:
+      # Gateway of the host_ssh network = the host itself. The SSH keys are only accepted from
+      # this subnet (authorized_keys from="..."), see README.
+      - "host.internal:${HOST_SSH_GATEWAY:?set HOST_SSH_GATEWAY in .env}"
+    environment:
+      MCP_SERVER_NAME: ${MCP_SERVER_NAME:-host-shell}
+      SSH_TARGET: ${SSH_TARGET:-root@host.internal}
+      SSH_PORT: ${SSH_PORT:-22}
+      ENABLE_WRITE_TOOLS: ${ENABLE_WRITE_TOOLS:-true}
+      MCP_GUARD_CMD: ${MCP_GUARD_CMD-/usr/local/bin/mcp-guard}
+      MAX_OUTPUT_CHARS: ${MAX_OUTPUT_CHARS:-100000}
+      MCP_INSTRUCTIONS_FILE: /app/instructions.md
+    volumes:
+      # private keys + known_hosts, readable by root only (see README)
+      - "${SSH_KEY_DIR:?set SSH_KEY_DIR in .env}:/run/ssh:ro"
+      # text the model gets as server instructions (describe your host here)
+      - "${INSTRUCTIONS_FILE:-./instructions.md}:/app/instructions.md:ro"
+      - "/etc/localtime:/etc/localtime:ro"
+    labels:
+      traefik.enable: true
+      traefik.docker.network: ${TRAEFIK_NETWORK:-traefik}
+      traefik.http.services.mcp.loadbalancer.server.port: 8000
+      # Three locks: secret path + "Authorization: Bearer <token>" header + source IP allowlist
+      traefik.http.routers.mcp.rule: Host(`${MCP_HOSTNAME:?}`) && PathPrefix(`/${MCP_SECRET_PATH:?}/`) && Header(`Authorization`, `Bearer ${MCP_BEARER_TOKEN:?}`)
+      traefik.http.routers.mcp.entrypoints: ${TRAEFIK_ENTRYPOINT:-websecure}
+      traefik.http.routers.mcp.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      traefik.http.routers.mcp.service: mcp
+      traefik.http.routers.mcp.middlewares: mcp-client-allowlist, mcp-strip-secret
+      # Default: Anthropic's outbound IP range, see https://platform.claude.com/docs/en/api/ip-addresses
+      traefik.http.middlewares.mcp-client-allowlist.ipallowlist.sourcerange: ${ALLOWED_SOURCE_RANGE:-160.79.104.0/21}
+      traefik.http.middlewares.mcp-strip-secret.stripprefix.prefixes: /${MCP_SECRET_PATH:?}
+      # Health route for mcp-guard on the host: it probes the same way through Traefik via the
+      # host's public IP. /guard-health only answers "ok" if SSH to the host works too.
+      traefik.http.routers.mcp-guard.rule: Host(`${MCP_HOSTNAME:?}`) && Path(`/${MCP_SECRET_PATH:?}/guard-health`)
+      traefik.http.routers.mcp-guard.entrypoints: ${TRAEFIK_ENTRYPOINT:-websecure}
+      traefik.http.routers.mcp-guard.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      traefik.http.routers.mcp-guard.service: mcp
+      traefik.http.routers.mcp-guard.middlewares: mcp-guard-hostonly, mcp-strip-secret
+      traefik.http.middlewares.mcp-guard-hostonly.ipallowlist.sourcerange: ${HOST_PUBLIC_IP:?set HOST_PUBLIC_IP in .env}/32
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "10"
+
+  # Read-only Docker API for run_ro (docker ps/inspect/logs), bound to loopback only.
+  # ro-gate points DOCKER_HOST at it; the sandbox only allows connections to localhost.
+  docker-socket-proxy-ro:
+    image: tecnativa/docker-socket-proxy:3.4
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CONTAINERS: 1
+      NETWORKS: 1
+      IMAGES: 1
+      VOLUMES: 1
+      INFO: 1
+      VERSION: 1
+      PING: 1
+    ports:
+      - "127.0.0.1:${DOCKER_RO_PROXY_PORT:-2377}:2375"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+
+networks:
+  proxy:
+    name: ${TRAEFIK_NETWORK:-traefik}
+    external: true
+  host_ssh:
+    ipam:
+      config:
+        - subnet: ${HOST_SSH_SUBNET:?set HOST_SSH_SUBNET in .env}
+          gateway: ${HOST_SSH_GATEWAY:?}

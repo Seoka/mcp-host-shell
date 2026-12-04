@@ -1,0 +1,23 @@
+# /etc/mcp-host-shell/ro-gate.conf
+# Paths the read-only tools must never see. One absolute path per line, no spaces.
+# Missing paths are ignored. Add EVERY file or directory that holds secrets.
+@docker_host=tcp://127.0.0.1:2377
+@max_runtime=300
+
+# SSH keys
+/root/.ssh
+/etc/ssh/ssh_host_ed25519_key
+/etc/ssh/ssh_host_rsa_key
+/etc/ssh/ssh_host_ecdsa_key
+# keys of the MCP container itself (SSH_KEY_DIR)
+/srv/mcp-host-shell/ssh
+# .env of this stack (bearer token, secret path)
+/opt/mcp-host-shell/.env
+# mcp-guard snapshots contain copies of .env files
+/var/lib/mcp-guard
+# examples - adapt to your host:
+#/opt/stacks/traefik/.env
+#/srv/traefik/acme
+#/opt/stacks/*/.env   <- globs are NOT expanded, list each file
+/etc/shadow
+/etc/gshadow

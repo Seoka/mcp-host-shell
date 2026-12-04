@@ -1,0 +1,9 @@
+# /root/.ssh/authorized_keys on the host
+# Both keys are accepted ONLY from the dedicated Docker network of the MCP container
+# (HOST_SSH_SUBNET in .env). Replace the subnet and the keys.
+
+# read-only key: pinned to ro-gate, no forwarding, no pty
+restrict,from="172.30.99.0/29",command="/usr/local/bin/ro-gate" ssh-ed25519 AAAA...REPLACE... mcp-host-shell-ro
+
+# read-write key: full root shell, but only from the MCP container network
+restrict,from="172.30.99.0/29" ssh-ed25519 AAAA...REPLACE... mcp-host-shell-rw

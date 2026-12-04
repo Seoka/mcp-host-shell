@@ -1,0 +1,9 @@
+[Unit]
+Description=mcp-guard: check MCP reachability, roll back recent MCP changes after an outage
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mcp-guard check
+TimeoutStartSec=20min
