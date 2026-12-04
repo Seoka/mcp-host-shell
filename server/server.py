@@ -154,9 +154,9 @@ async def read_remote(path: str, key: str) -> tuple[int, str, str]:
     return code, out.decode(errors="replace"), err.decode(errors="replace")
 
 
-async def write_remote(path: str, content: str) -> tuple[int, str]:
+async def write_remote(path: str, content: str, tool: str = "write_file") -> tuple[int, str]:
     p = shlex.quote(path)
-    cmd = guarded(f"mkdir -p -- \"$(dirname -- {p})\" && cat > {p}", f"write_file {path}", 60)
+    cmd = guarded(f"mkdir -p -- \"$(dirname -- {p})\" && cat > {p}", f"{tool} {path}", 60)
     code, _, err = await ssh(cmd, stdin=content.encode(), timeout=90, key=RW_KEY)
     return code, err.decode(errors="replace")
 
@@ -271,7 +271,7 @@ async def edit_file(
         audit("edit_file", f"{path} ({count} matches, aborted)", 1, started)
         hint = "" if count == 0 else "; make it unique or set replace_all"
         return f"Aborted: old_string occurs {count} times{hint}."
-    code, err = await write_remote(path, text.replace(old_string, new_string))
+    code, err = await write_remote(path, text.replace(old_string, new_string), tool="edit_file")
     audit("edit_file", f"{path} ({count} replacement(s))", code, started)
     return f"Error while writing (exit {code}): {err.strip()}" if code else f"{count} replacement(s) in {path}."
 

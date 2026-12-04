@@ -11,6 +11,7 @@ Longer explanations per release: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 - `install.sh` installs the host part (`ro-gate`, `mcp-guard`, configs, systemd timer); configs
   are never overwritten; `--uninstall`, `--no-guard`, `--prefix`, `--destdir`.
 - Server reports its version (MCP `serverInfo`, log line at start).
+- `edit_file` is recorded as `edit_file` (not `write_file`) in the `mcp-guard` journal.
 - `mcp-guard`: `VERIFY_TRIES` / `VERIFY_SLEEP` for the check after a rollback.
 - Tests: unit tests for the server and the version tool (coverage at least 85 %), shell tests for
   `ro-gate`, `mcp-guard` and `install.sh`, end-to-end test on a real systemd host (SSH, sandbox,

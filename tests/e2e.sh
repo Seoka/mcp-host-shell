@@ -107,7 +107,8 @@ expect "run_ro cannot write /etc" "$(call run_ro '{"command":"echo x >> /etc/hos
 expect "read_file works" "$(call read_file '{"path":"/etc/hostname"}')" "$(head -1 /etc/hostname)"
 out=$(call read_file '{"path":"/root/e2e-secret"}')
 expect_not "hidden file is not readable" "$out" "TOP SECRET"
-expect "hidden file gives an error" "$out" "Error"
+# a hidden file appears as an empty, inaccessible file (systemd InaccessiblePaths), a hidden directory as empty
+if grep -qxF "(empty file)" <<<"$out" || grep -qF "Error" <<<"$out"; then ok "hidden file reads as empty or error"; else fail "hidden file reads as empty or error"; fi
 expect_not "run_ro cannot read hidden file" "$(call run_ro '{"command":"cat /root/e2e-secret; ls /root/.ssh"}')" "TOP SECRET"
 expect_not "run_ro cannot read private keys" "$(call run_ro "{\"command\":\"cat $KEYS/id_ed25519\"}")" "PRIVATE KEY"
 expect "run_ro has no network" "$(call run_ro '{"command":"curl -sS -m 5 https://example.com >/dev/null; echo rc=$?"}')" "rc="

@@ -150,6 +150,14 @@ def test_edit_file(monkeypatch):
     assert fake.calls[0]["key"] == srv.RW_KEY
 
 
+def test_edit_file_guard_label(monkeypatch):
+    srv = load(monkeypatch, MCP_GUARD_CMD="/opt/guard")
+    fake = FakeSSH([(0, b"abc", b""), (0, b"", b"")])
+    monkeypatch.setattr(srv, "ssh", fake)
+    run(srv.edit_file("/f", "b", "x"))
+    assert "'edit_file /f'" in fake.calls[1]["cmd"]
+
+
 def test_edit_file_not_found(monkeypatch):
     srv = load(monkeypatch)
     monkeypatch.setattr(srv, "ssh", FakeSSH([(0, b"abc", b"")]))
