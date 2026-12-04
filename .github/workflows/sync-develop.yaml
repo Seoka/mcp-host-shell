@@ -1,0 +1,104 @@
+# main -> develop automatically: after every green CI run on main (push), main is merged into
+# develop with a merge commit and pushed directly (no PR).
+#
+# The push uses a deploy key (secret SYNC_DEPLOY_KEY) that is the only exception in the develop
+# ruleset. A deploy key can only git-push to this repository: no API, no settings. GITHUB_TOKEN
+# stays read-only and may at most open an issue.
+#
+# develop always carries a version with the suffix "-develop" (tools/version.py). So that the
+# VERSION line does not conflict, this runs in three steps, each its own commit, which the develop
+# guard accepts as "pure version commit" or "pure merge of main":
+#   1. only if main changed the version (release/hotfix): reset VERSION on develop to the merge base,
+#   2. merge main (main's version then comes in without conflict),
+#   3. set the version to <next patch>-develop.
+#
+# On a merge conflict nothing is forced: the run fails and opens an issue. Then bring main back by PR.
+name: main to develop
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sync-develop
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge main into develop
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Deploy key present?
+        env:
+          KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Secret SYNC_DEPLOY_KEY is missing (see .github/rulesets/README.md)."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: develop
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SYNC_DEPLOY_KEY }}
+          persist-credentials: true
+      - name: Merge main (the green build) into develop
+        run: |
+          set -eu
+          git fetch origin main develop
+          # take exactly the commit that was built green, not a newer one
+          git merge-base --is-ancestor "$SHA" origin/main \
+            || { echo "::error::$SHA is not (any more) in main."; exit 1; }
+          if git merge-base --is-ancestor "$SHA" origin/develop; then
+            echo "main ($SHA) is already in develop, nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B develop origin/develop
+          ver_at() { git show "$1:VERSION" | tr -d '[:space:]'; }
+          base=$(git merge-base HEAD "$SHA")
+          basever=$(ver_at "$base")
+          mainver=$(ver_at "$SHA")
+          # 1. reset VERSION on develop to the merge base if main changed it
+          if [ "$mainver" != "$basever" ] && [ "$(python3 tools/version.py get)" != "$basever" ]; then
+            python3 tools/version.py set "$basever"
+            git commit -q -m "Version $basever before merging main (develop suffix follows)" -- VERSION
+          fi
+          # 2. merge main
+          if ! git merge --no-ff --no-edit -m "main ($SHA) into develop" "$SHA"; then
+            git merge --abort || true
+            echo "::error::Merge conflict between main ($SHA) and develop. Nothing pushed."
+            exit 1
+          fi
+          # 3. develop suffix
+          new=$(python3 tools/version.py develop)
+          if ! git diff --quiet; then
+            git commit -q -m "develop suffix: version $new" -- VERSION
+          fi
+          git push origin develop
+          echo "main ($SHA) merged into develop, version $new."
+      - name: Open an issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="main to develop failed (${SHA:0:7})"
+          if [ "$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number --jq length)" = "0" ]; then
+            gh issue create -R "$REPO" --title "$title" \
+              --body "The automatic merge of main ($SHA) into develop failed (conflict or missing deploy key): $RUN. Please bring it back by PR (e.g. from a release/* branch)."
+          fi

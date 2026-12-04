@@ -1,5 +1,9 @@
 # mcp-host-shell
 
+[![CI](https://github.com/Seoka/mcp-host-shell/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/Seoka/mcp-host-shell/actions/workflows/ci.yaml)
+[![Release](https://img.shields.io/github/v/release/Seoka/mcp-host-shell)](https://github.com/Seoka/mcp-host-shell/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 A small, self-hosted [MCP](https://modelcontextprotocol.io) server that gives Claude (claude.ai custom
 connector) shell access to **your own Linux server**, with a strict split between read-only and
 write access, and a dead-man switch that undoes changes if they lock you out.
@@ -101,12 +105,20 @@ allowed IP) using the RW tools to do damage that does not break reachability. Ke
 
 All commands as root. The paths below are examples; adjust them and the config files together.
 
-### 1. Get the code and configure
+### 1. Download a release and configure
+
+Take the newest version from the [releases](https://github.com/Seoka/mcp-host-shell/releases):
 
 ```bash
-git clone https://github.com/Seoka/mcp-host-shell.git /opt/mcp-host-shell
+V=0.1.0                                   # newest release
+cd /tmp
+curl -fLO "https://github.com/Seoka/mcp-host-shell/releases/download/v$V/mcp-host-shell-$V.tar.gz"
+curl -fLO "https://github.com/Seoka/mcp-host-shell/releases/download/v$V/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "mcp-host-shell-$V.tar.gz" && mv "mcp-host-shell-$V" /opt/mcp-host-shell
 cd /opt/mcp-host-shell
 cp .env.example .env && chmod 600 .env
+sed -i "s/^MCP_VERSION=.*/MCP_VERSION=$V/" .env
 cp instructions.example.md instructions.md      # describe your host for the model
 # fill in .env: MCP_HOSTNAME, HOST_PUBLIC_IP, subnet, ...
 sed -i "s/^MCP_SECRET_PATH=.*/MCP_SECRET_PATH=$(openssl rand -hex 32)/" .env
@@ -138,11 +150,13 @@ If a host firewall is active, allow SSH from the container subnet, e.g.
 ### 3. Host scripts
 
 ```bash
-install -m 755 host/ro-gate host/mcp-guard /usr/local/bin/
-install -d -m 700 /etc/mcp-host-shell
-install -m 600 host/ro-gate.conf.example   /etc/mcp-host-shell/ro-gate.conf
-install -m 600 host/mcp-guard.conf.example /etc/mcp-host-shell/mcp-guard.conf
+./install.sh                # or: ./install.sh --no-guard  (without the dead-man switch)
 ```
+
+This installs `ro-gate` and `mcp-guard` to `/usr/local/bin`, creates
+`/etc/mcp-host-shell/{ro-gate,mcp-guard}.conf` from the templates (existing files are never
+overwritten; a new template lands next to them as `*.new`) and enables `mcp-guard.timer`.
+`./install.sh --help` shows the options; `./install.sh --uninstall` removes scripts and units.
 
 Edit **`/etc/mcp-host-shell/ro-gate.conf`** and list every path that contains secrets: SSH keys,
 every `.env` file, ACME/TLS keys, password stores, backup credentials, `SSH_KEY_DIR`, this
@@ -153,21 +167,13 @@ must fail).
 Edit **`/etc/mcp-host-shell/mcp-guard.conf`**: `MCP_ENV_FILE`, and `TRACK_PATHS` (your compose
 stacks, scripts and the configuration that decides whether the server stays reachable).
 
-Then enable the timer:
-
-```bash
-install -m 644 host/systemd/mcp-guard.service host/systemd/mcp-guard.timer /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now mcp-guard.timer
-```
-
-If you do not want the dead-man switch, skip this and set `MCP_GUARD_CMD=` (empty) in `.env`.
+Without the dead-man switch (`--no-guard`) set `MCP_GUARD_CMD=` (empty) in `.env`.
 
 ### 4. Start
 
 ```bash
 cd /opt/mcp-host-shell
-docker compose up -d --build
+docker compose pull mcp && docker compose up -d     # or build from source: docker compose up -d --build
 docker compose logs -f mcp
 mcp-guard status          # "check now: ok" once Traefik has a certificate
 ```
@@ -196,6 +202,7 @@ Container (`.env`, passed through `docker-compose.yml`):
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `MCP_VERSION` | `latest` | image version (`ghcr.io/seoka/mcp-host-shell:<MCP_VERSION>`) |
 | `MCP_HOSTNAME` | – | public host name of the endpoint |
 | `MCP_SECRET_PATH` | – | secret path prefix (stripped by Traefik) |
 | `MCP_BEARER_TOKEN` | – | required `Authorization: Bearer` value |
@@ -232,13 +239,60 @@ State lives in `/var/lib/mcp-guard` (keep it hidden from `ro-gate`: snapshots co
 If packages were installed since the snapshot (pacman, dpkg, dnf, zypper or apk log changed),
 `/etc` is not restored, so old configs are not mixed with new package versions.
 
+## Updating
+
+```bash
+V=0.1.1                                   # new release
+cd /tmp && curl -fLO "https://github.com/Seoka/mcp-host-shell/releases/download/v$V/mcp-host-shell-$V.tar.gz"
+tar -xzf "mcp-host-shell-$V.tar.gz" && cd "mcp-host-shell-$V"
+./install.sh                              # updates ro-gate/mcp-guard, keeps your configs
+cp docker-compose.yml /opt/mcp-host-shell/   # if the release notes say it changed
+cd /opt/mcp-host-shell && sed -i "s/^MCP_VERSION=.*/MCP_VERSION=$V/" .env
+docker compose pull mcp && docker compose up -d
+```
+
+Read the [release notes](RELEASE_NOTES.md) first; they say when a config file needs attention.
+
+## Versions and channels
+
+| Channel | Branch | Image | Version |
+|---|---|---|---|
+| stable | `main` | `ghcr.io/seoka/mcp-host-shell:<X.Y.Z>`, `:<X.Y>`, `:latest` | `X.Y.Z` |
+| develop | `develop` | `ghcr.io/seoka/mcp-host-shell:develop` | `<next patch>-develop` |
+
+The version lives in [`VERSION`](VERSION) and is handled by `tools/version.py`. On develop it
+always reads `<next patch>-develop`. A release (`release/*` from develop, `hotfix/*` from main)
+sets the real number with `tools/version.py set X.Y.Z` and renames "Unreleased" in
+[CHANGELOG.md](CHANGELOG.md) and [RELEASE_NOTES.md](RELEASE_NOTES.md) to the number. After the
+merge into main and a green CI run, `release.yaml` builds the image for amd64 and arm64, tags
+`vX.Y.Z` and publishes the GitHub release with the host package and checksums;
+`sync-develop.yaml` merges main back into develop and sets the develop suffix again. Branch rules
+and checks: [.github/rulesets/README.md](.github/rulesets/README.md).
+
 ## Development
 
 ```bash
-pip install mcp==2.3.0
-LISTEN_HOST=127.0.0.1 MCP_GUARD_CMD= python server/server.py
-shellcheck host/ro-gate host/mcp-guard
+pip install -r server/requirements.txt -r tests/requirements.txt
+python -m pytest --cov                   # unit tests, coverage at least 85 %
+for t in tests/shell/ro-gate.sh tests/shell/mcp-guard.sh tests/shell/install.sh; do bash "$t"; done
+pipx run ruff==0.17.6 check .
+shellcheck -x host/ro-gate host/mcp-guard install.sh tests/e2e.sh tests/shell/*.sh
+sudo tests/e2e.sh                        # end to end on a throwaway systemd host (changes it!)
+LISTEN_HOST=127.0.0.1 MCP_GUARD_CMD= python server/server.py   # run locally
 ```
+
+CI runs all of this on every push, plus a secret scan of the whole history (gitleaks) and an
+arm64 build. No secrets belong in this repository: tokens, keys and host names only live in your
+`.env` and `/etc/mcp-host-shell` on the server.
+
+## Who built this
+
+The code of this repository (server, host scripts, tests, CI and documentation) was written by
+**Claude**, Anthropic's AI model, in Claude Code sessions. The repository owner commissioned it,
+set the requirements and decisions, runs it on their own server and approves every change.
+
+All commits carry the author `Seoka (Claude)`. Pull requests are merged with a merge commit (not
+squash or rebase), so that this stays visible in `git blame`.
 
 ## License
 

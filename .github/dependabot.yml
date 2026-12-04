@@ -1,0 +1,19 @@
+# Reports new versions of third-party code as pull requests into develop (git flow; CI tests them
+# like any other change).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /server
+    target-branch: develop
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /server
+    target-branch: develop
+    schedule:
+      interval: weekly

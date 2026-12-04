@@ -1,0 +1,21 @@
+# Tool configuration only (the server is shipped as a container image, not as a Python package).
+[tool.ruff]
+line-length = 130
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I"]
+# tool docstrings are user-facing descriptions and stay on one line
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+addopts = "-p no:cacheprovider"
+
+[tool.coverage.run]
+source = ["server", "tools"]
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
