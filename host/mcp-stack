@@ -1,0 +1,319 @@
+#!/bin/bash
+# mcp-stack: docker compose stacks with guard rails, for the mcp-host-shell MCP server.
+#
+# Why: a single container that defines a Traefik router, middleware or service under a name that
+# another container already uses - with a different configuration - makes Traefik drop both
+# definitions. Every router that uses the name then returns 404, often for every site on the host.
+#
+#   check <stack>                compose file valid? Traefik names (routers/middlewares/services)
+#                                defined with a different configuration than in running containers?
+#                                traefik.docker.network set where needed? Prints names only, never
+#                                label values (rules can contain secrets).
+#   up <stack> [--build] [--pull] [service...]
+#                                check -> save state (files + image ids) -> docker compose up -d
+#                                -> wait up to WAIT_SECS for running/healthy -> show new Traefik errors
+#   rollback <stack> [state]     files and images of the last (or the given) state before an `up`
+#   states <stack>               list saved states
+#   status [stack]               overview (without a stack: all stacks); also works in the ro-gate sandbox
+#
+# A stack is a directory $STACKS_DIR/<stack> with a compose file.
+# Saved states: $STATE/<stack>/<state>/ (files.tar, images.tsv), the last KEEP per stack. Their
+# images are tagged mcp-rollback/<stack>-<service>:<state> (protects them from image prune).
+#
+# Config: /etc/mcp-host-shell/mcp-stack.conf (override with MCP_STACK_CONF), a bash file, optional.
+# SPDX-License-Identifier: MIT
+set -u
+umask 077
+export LC_ALL=C.UTF-8
+
+# ---- defaults (override in the config file) ----
+STACKS_DIR=/opt/stacks
+STATE=/var/lib/mcp-stack
+KEEP=5
+WAIT_SECS=90
+# Traefik container whose log is checked after up/rollback; empty = first running container
+# whose image name contains "traefik"
+TRAEFIK_CONTAINER=
+# stack directories larger than this are not saved (only images)
+MAX_SAVE_MB=50
+# load "export" lines from root's ~/.bashrc (variables used in compose files)
+SOURCE_BASHRC_EXPORTS=1
+
+CONF=${MCP_STACK_CONF:-/etc/mcp-host-shell/mcp-stack.conf}
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+compose_file() { # dir -> first compose file name, or nothing
+  local f
+  for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    [ -f "$1/$f" ] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+
+stack_dir() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid stack name: ${1:-}"
+  local d=$STACKS_DIR/$1
+  compose_file "$d" >/dev/null || die "not a compose stack: $d"
+  echo "$d"
+}
+
+load_env() {
+  if [ "$SOURCE_BASHRC_EXPORTS" = 1 ]; then eval "$(grep -E '^export ' /root/.bashrc 2>/dev/null)"; fi
+}
+
+traefik_container() {
+  if [ -n "$TRAEFIK_CONTAINER" ]; then echo "$TRAEFIK_CONTAINER"; return; fi
+  docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null | awk -F'\t' 'tolower($2) ~ /traefik/ {print $1; exit}'
+}
+
+# Traefik objects: "<kind>\t<name>\t<hash of the configuration>" from a label map (JSON object on stdin)
+traefik_objects() {
+  jq -r '
+    to_entries
+    | map(select(.key | test("^traefik\\.(http|tcp|udp)\\.(routers|middlewares|services|serverstransports|serversTransports)\\.[^.]+\\.")))
+    | map(.key |= capture("^traefik\\.(?<proto>[^.]+)\\.(?<kind>[^.]+)\\.(?<name>[^.]+)\\.(?<rest>.*)$") )
+    | group_by(.key.proto + "." + .key.kind + "." + .key.name)
+    | .[]
+    | [ (.[0].key.proto + "." + .[0].key.kind), .[0].key.name,
+        (map(.key.rest + "=" + (.value|tostring)) | sort | join("\n") | @base64) ] | @tsv' \
+  | while IFS=$'\t' read -r kind name cfg; do
+      printf '%s\t%s\t%s\n' "$kind" "$name" "$(printf '%s' "$cfg" | sha256sum | cut -c1-16)"
+    done
+}
+
+cmd_check() { # stack -> exit 0 ok, 1 errors
+  local stack=$1 d json errors=0 warns=0 project err mine others dup stray
+  local svc row n kind name sum ocont okind oname osum enable routers net nets image
+  d=$(stack_dir "$stack") || exit 1
+  load_env
+  cd "$d" || exit 1
+  echo "== check stack $stack =="
+  # shellcheck disable=SC2001
+  err=$(docker compose config -q 2>&1) || { echo "ERROR: docker compose config:"; sed 's/^/  /' <<<"$err"; return 1; }
+  json=$(docker compose config --format json 2>/dev/null) || { echo "ERROR: docker compose config --format json"; return 1; }
+  project=$(jq -r '.name' <<<"$json")
+
+  # 1) Traefik objects of this stack
+  mine=$(jq -c '.services | to_entries[] | {svc: .key, labels: (.value.labels // {})}' <<<"$json" |
+    while read -r row; do
+      svc=$(jq -r .svc <<<"$row")
+      jq -c .labels <<<"$row" | traefik_objects | sed "s/^/$svc\t/"
+    done)
+  # defined twice inside the stack with different configurations?
+  dup=$(awk -F'\t' '{k=$2"\t"$3; if (k in h && h[k]!=$4) print $2" "$3" ("s[k]" and "$1")"; h[k]=$4; s[k]=$1}' <<<"$mine")
+  if [ -n "$dup" ]; then
+    while read -r row; do echo "ERROR: defined twice in the stack with different configurations: $row"; errors=$((errors + 1)); done <<<"$dup"
+  fi
+
+  # 2) against running containers of other projects (or containers without compose)
+  others=$(docker ps -q | xargs -r docker inspect | jq -c --arg p "$project" '.[]
+      | select((.Config.Labels["com.docker.compose.project"] // "") != $p)
+      | {name: (.Name|ltrimstr("/")), labels: (.Config.Labels // {})}' |
+    while read -r row; do
+      n=$(jq -r .name <<<"$row")
+      jq -c .labels <<<"$row" | traefik_objects | sed "s/^/$n\t/"
+    done)
+  if [ -n "$mine" ] && [ -n "$others" ]; then
+    while IFS=$'\t' read -r svc kind name sum; do
+      while IFS=$'\t' read -r ocont okind oname osum; do
+        [ "$kind" = "$okind" ] && [ "$name" = "$oname" ] || continue
+        if [ "$sum" != "$osum" ]; then
+          echo "ERROR: $kind '$name' (service $svc) is already defined in container $ocont - with a DIFFERENT configuration."
+          echo "       Traefik then drops both: every router that uses '$name' returns 404."
+          errors=$((errors + 1))
+        else
+          echo "WARNING: $kind '$name' (service $svc) is also defined in container $ocont (same configuration)."
+          warns=$((warns + 1))
+        fi
+      done <<<"$others"
+    done <<<"$mine"
+  fi
+
+  # 3) services with Traefik routers: traefik.docker.network needed with more than one network,
+  #    and it must be one of the service's networks. ("|" as separator: empty fields would
+  #    collapse with IFS=tab.) Traefik itself (image name contains "traefik") is skipped.
+  while IFS='|' read -r svc enable routers net nets image; do
+    [ "$enable" = "true" ] && [ "${routers:-0}" -gt 0 ] || continue
+    case "${image,,}" in *traefik*) continue ;; esac
+    if [ -z "$net" ]; then
+      if [ "$(tr ',' '\n' <<<"$nets" | grep -c .)" -gt 1 ]; then
+        echo "ERROR: service $svc has Traefik routers and several networks ($nets), but no traefik.docker.network label."
+        errors=$((errors + 1))
+      fi
+    elif ! tr ',' '\n' <<<"$nets" | grep -qxF "$net"; then
+      echo "ERROR: service $svc: traefik.docker.network=$net, but the service is not in that network ($nets)."
+      errors=$((errors + 1))
+    fi
+  done < <(jq -r '.networks as $n | .services | to_entries[] | [ .key, (.value.labels["traefik.enable"] // "" | tostring),
+      ((.value.labels // {}) | keys | map(select(test("^traefik\\.(http|tcp|udp)\\.routers\\."))) | length | tostring),
+      (.value.labels["traefik.docker.network"] // ""),
+      ((.value.networks // {}) | keys | map(. as $k | ($n[$k].name // $k)) | join(",")),
+      (.value.image // "") ] | join("|")' <<<"$json")
+
+  # 4) containers without compose that carry Traefik labels (test containers never should)
+  stray=$(docker ps -q | xargs -r docker inspect | jq -r '.[] | select((.Config.Labels["com.docker.compose.project"] // "") == "")
+      | select(.Config.Labels // {} | keys | map(startswith("traefik.")) | any) | .Name | ltrimstr("/")')
+  if [ -n "$stray" ]; then
+    while read -r row; do echo "WARNING: container $row runs without compose but has Traefik labels."; warns=$((warns + 1)); done <<<"$stray"
+  fi
+
+  echo "Result: $errors error(s), $warns warning(s)."
+  [ "$errors" = 0 ]
+}
+
+save_state() { # stack dir -> prints the state id
+  local stack=$1 d=$2 id sd project old
+  id=$(date +%Y%m%d-%H%M%S)
+  sd=$STATE/$stack/$id
+  mkdir -p "$sd"
+  tar -C "$d" -cf "$sd/files.tar" --exclude=node_modules --exclude=.git --exclude='*.bak-*' \
+      --exclude=__pycache__ --exclude-backups --exclude='*.log' . 2>/dev/null
+  if [ "$(stat -c %s "$sd/files.tar")" -gt $((MAX_SAVE_MB * 1024 * 1024)) ]; then
+    rm -f "$sd/files.tar"; echo "Note: stack directory > $MAX_SAVE_MB MB, files not saved" >&2
+  fi
+  project=$(cd "$d" && docker compose config --format json 2>/dev/null | jq -r .name)
+  : > "$sd/images.tsv"
+  docker ps -aq --filter "label=com.docker.compose.project=$project" | xargs -r docker inspect |
+    jq -r '.[] | [ .Config.Labels["com.docker.compose.service"], .Image, .Config.Image ] | @tsv' | sort -u |
+  while IFS=$'\t' read -r svc img name; do
+    docker tag "$img" "mcp-rollback/$stack-$svc:$id" 2>/dev/null
+    printf '%s\t%s\t%s\n' "$svc" "$img" "$name" >> "$sd/images.tsv"
+  done
+  # drop old states (and their tags)
+  find "$STATE/$stack" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP" | while read -r old; do
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep -F ":${old##*/}" | grep "^mcp-rollback/$stack-" | xargs -r docker rmi >/dev/null 2>&1
+    rm -rf "$old"
+  done
+  echo "$id"
+}
+
+wait_healthy() { # dir seconds
+  local d=$1 max=$2 t=0 bad=''
+  while [ "$t" -lt "$max" ]; do
+    bad=$(cd "$d" && docker compose ps -a --format json 2>/dev/null | jq -rs 'flatten | .[]
+        | select((.State == "exited" and .ExitCode == 0) | not)
+        | select(.State != "running" or (.Health != "" and .Health != "healthy")) | .Service + "=" + .State + (if .Health != "" then "/" + .Health else "" end)')
+    [ -z "$bad" ] && { echo "All containers are running (after ${t}s)."; return 0; }
+    sleep 5; t=$((t + 5))
+  done
+  echo "Not ready after ${max}s: $(tr '\n' ' ' <<<"$bad")"
+  return 1
+}
+
+show_after() { # dir since
+  local d=$1 since=$2 n tc
+  (cd "$d" && docker compose ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Status}}\t{{.Image}}')
+  tc=$(traefik_container)
+  [ -n "$tc" ] || return 0
+  n=$(docker logs --since "$since" "$tc" 2>&1 | grep -ciE 'level=error|"level":"error"| ERR ')
+  echo "Traefik errors since the start: $n"
+  [ "$n" -gt 0 ] && docker logs --since "$since" "$tc" 2>&1 | grep -iE 'level=error|"level":"error"| ERR ' | tail -8 | cut -c1-400
+  return 0
+}
+
+cmd_up() {
+  local stack=$1; shift
+  local d build='' pull=() svcs=() a id since rc out
+  d=$(stack_dir "$stack") || exit 1
+  for a in "$@"; do
+    case "$a" in
+      --build) build=--build ;;
+      --pull) pull=(--pull always) ;;
+      *) [[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid service name: $a"; svcs+=("$a") ;;
+    esac
+  done
+  cmd_check "$stack" || { echo "ABORTED: check failed, nothing changed."; exit 1; }
+  load_env
+  id=$(save_state "$stack" "$d")
+  echo "State saved: $id (undo with stack_rollback)"
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  echo "== docker compose up -d $build ${pull[*]} ${svcs[*]} =="
+  out=$(mktemp)
+  (cd "$d" && timeout 900 docker compose up -d $build "${pull[@]}" "${svcs[@]}" > "$out" 2>&1)
+  rc=$?
+  grep -vE 'Pulling fs layer|Waiting|Downloading|Extracting|Verifying|Download complete|Pull complete|Already exists' "$out" | tail -40
+  rm -f "$out"
+  [ $rc = 0 ] || echo "docker compose up ended with exit $rc"
+  wait_healthy "$d" "$WAIT_SECS"
+  show_after "$d" "$since"
+  return $rc
+}
+
+cmd_states() {
+  local stack=$1 sd
+  stack_dir "$stack" >/dev/null || exit 1
+  [ -d "$STATE/$stack" ] || { echo "(no saved states - there was no stack_up for $stack yet)"; return 0; }
+  find "$STATE/$stack" -mindepth 1 -maxdepth 1 -type d | sort -r | while read -r sd; do
+    echo "${sd##*/}  files: $([ -f "$sd/files.tar" ] && echo yes || echo no)  images: $(cut -f1,3 "$sd/images.tsv" | tr '\t' '=' | tr '\n' ' ')"
+  done
+}
+
+cmd_rollback() {
+  local stack=$1 want=${2:-} d sd day T f since
+  d=$(stack_dir "$stack") || exit 1
+  load_env
+  if [ -n "$want" ]; then
+    [[ "$want" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "invalid state: $want"
+    sd=$STATE/$stack/$want
+  else
+    sd=$(find "$STATE/$stack" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -1)
+  fi
+  [ -n "$sd" ] && [ -d "$sd" ] || die "no saved state for $stack${want:+ ($want)}"
+  day=$(date +%F)
+  echo "== rollback $stack to state ${sd##*/} =="
+  if [ -f "$sd/files.tar" ]; then
+    T=$(mktemp -d); tar -C "$T" -xf "$sd/files.tar"
+    (cd "$T" && find . -type f) | while read -r f; do
+      f=${f#./}
+      if ! cmp -s "$T/$f" "$d/$f"; then
+        [ -f "$d/$f" ] && cp -a "$d/$f" "$d/$f.bak-$day-stack_rollback"
+        mkdir -p "$(dirname "$d/$f")"
+        if [ -f "$d/$f" ]; then cp --preserve=mode,ownership,timestamps "$T/$f" "$d/$f"; else cp -a "$T/$f" "$d/$f"; fi
+        echo "file restored: $f (previous version kept as $f.bak-$day-stack_rollback)"
+      fi
+    done
+    rm -rf "$T"
+  fi
+  while IFS=$'\t' read -r svc img name; do
+    if docker image inspect "$img" >/dev/null 2>&1; then
+      docker tag "$img" "$name" && echo "image restored: $svc -> $name = ${img:7:12}"
+    else
+      echo "WARNING: image of $svc (${img:7:12}) no longer exists"
+    fi
+  done < "$sd/images.tsv"
+  cmd_check "$stack" || echo "WARNING: the check reports errors - going on anyway, this is a rollback to an old state."
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  (cd "$d" && timeout 900 docker compose up -d --no-build --pull never 2>&1 | tail -30)
+  wait_healthy "$d" "$WAIT_SECS"
+  show_after "$d" "$since"
+}
+
+cmd_status() {
+  local stack=${1:-} d s
+  if [ -n "$stack" ]; then
+    d=$(stack_dir "$stack") || exit 1
+    docker ps -a --filter "label=com.docker.compose.project.working_dir=$d" \
+      --format 'table {{.Label "com.docker.compose.service"}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'
+    return
+  fi
+  printf '%-20s %-8s %-9s %s\n' STACK RUNNING PROBLEMS DETAILS
+  for d in "$STACKS_DIR"/*/; do
+    d=${d%/}; s=${d##*/}
+    compose_file "$d" >/dev/null || continue
+    docker ps -a --filter "label=com.docker.compose.project.working_dir=$d" --format '{{.Names}}|{{.State}}|{{.Status}}' |
+      awk -F'|' -v s="$s" '{n++; if ($2=="running") r++; if ($2!="running" || $3 ~ /unhealthy|starting/) {p++; det=det $1"("$2", "$3") "}}
+        END {if (n==0) printf "%-20s %-8s %-9s %s\n", s, "-", "-", "no containers"; else printf "%-20s %-8s %-9s %s\n", s, r+0"/"n, p+0, det}'
+  done
+}
+
+case "${1:-}" in
+  check) [ -n "${2:-}" ] || die "stack missing"; cmd_check "$2" ;;
+  up) shift; [ $# -ge 1 ] || die "stack missing"; cmd_up "$@" ;;
+  rollback) [ -n "${2:-}" ] || die "stack missing"; cmd_rollback "$2" "${3:-}" ;;
+  states) [ -n "${2:-}" ] || die "stack missing"; cmd_states "$2" ;;
+  status) cmd_status "${2:-}" ;;
+  *) sed -n '2,25p' "$0"; exit 1 ;;
+esac

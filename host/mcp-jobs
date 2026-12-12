@@ -1,0 +1,160 @@
+#!/bin/bash
+# mcp-jobs: background jobs for the mcp-host-shell MCP server.
+#
+# Why: claude.ai aborts every tool call after about 240 s. Long commands (builds, pulls, backups,
+# scans) therefore run as a transient systemd unit mcp-job-<id>; the server asks for state and
+# output later (tools job_start, job_status, job_list, job_kill).
+# Every job registers with mcp-guard (begin/end), so a running job keeps the change set open, and
+# it is recorded as one change in the change journal (mcp-journal pre/post).
+#
+# Commands: start <id> <timeout_s> <cwd>   (the command comes on stdin)
+#           list | status <id> | output <id> <offset_bytes> <max_bytes> | kill <id> | prune
+# Data:     $JOBS_DIR/<id>/{cmd,cwd,timeout,started,ended,exit,out}; finished jobs older than
+#           KEEP_HOURS are deleted.
+#
+# Config: /etc/mcp-host-shell/mcp-jobs.conf (override with MCP_JOBS_CONF), a bash file, optional.
+# SPDX-License-Identifier: MIT
+set -u
+umask 077
+export LC_ALL=C.UTF-8
+
+# ---- defaults (override in the config file) ----
+JOBS_DIR=/var/lib/mcp-jobs
+KEEP_HOURS=48
+GUARD_CMD=/usr/local/bin/mcp-guard       # empty = no dead-man switch
+JOURNAL_CMD=/usr/local/bin/mcp-journal   # empty = no change journal
+# load "export" lines from root's ~/.bashrc before the command (like the server's SHELL_PRELUDE)
+SOURCE_BASHRC_EXPORTS=1
+
+CONF=${MCP_JOBS_CONF:-/etc/mcp-host-shell/mcp-jobs.conf}
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+valid_id() { [[ "${1:-}" =~ ^[0-9]{8}-[0-9]{6}-[a-z0-9]{4}$ ]] || { echo "invalid job id: ${1:-}" >&2; exit 2; }; }
+unit() { echo "mcp-job-$1"; }
+
+state() { # $1=id -> running|done|aborted|unknown
+  local d=$JOBS_DIR/$1
+  if [ -f "$d/exit" ]; then echo "done"; return; fi
+  if systemctl is-active --quiet "$(unit "$1")" 2>/dev/null; then echo running; return; fi
+  if [ -f "$d/started" ]; then echo aborted; else echo unknown; fi
+}
+
+prune() {
+  local d
+  for d in "$JOBS_DIR"/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/}
+    systemctl is-active --quiet "mcp-job-${d##*/}" 2>/dev/null && continue
+    # only deleted if no file of the job is younger than KEEP_HOURS
+    [ -z "$(find "$d" -type f -mmin -$((KEEP_HOURS * 60)) 2>/dev/null | head -1)" ] && rm -rf "$d"
+  done
+}
+
+human_time() { if [ -f "$1" ]; then date -d "@$(cat "$1")" '+%F %T'; else echo "-"; fi; }
+
+cmd_start() {
+  local id=${1:-} timeout=${2:-} cwd=${3:-} d q
+  valid_id "$id"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || { echo "timeout must be a number" >&2; exit 2; }
+  [ -d "$cwd" ] || { echo "working directory missing: $cwd" >&2; exit 2; }
+  mkdir -p "$JOBS_DIR"; chmod 700 "$JOBS_DIR"
+  prune
+  d=$JOBS_DIR/$id
+  mkdir "$d" || exit 1
+  cat > "$d/cmd"
+  printf '%s' "$cwd" > "$d/cwd"
+  echo "$timeout" > "$d/timeout"
+  : > "$d/out"
+  q=$(printf '%q' "$d")
+  # job body: .bashrc exports, journal and mcp-guard around it, hard timeout, keep the exit code
+  {
+    echo '#!/bin/bash'
+    [ "$SOURCE_BASHRC_EXPORTS" = 1 ] && echo "eval \"\$(grep -E '^export ' /root/.bashrc 2>/dev/null)\""
+    echo "date +%s > $q/started"
+    printf '%s\n' "__L=\"job $id: \$(head -c 1400 $q/cmd | tr '\\n' ' ')\""
+    [ -n "$JOURNAL_CMD" ] && echo "$(printf '%q' "$JOURNAL_CMD") pre >/dev/null 2>&1 </dev/null"
+    [ -n "$GUARD_CMD" ] && echo "__G=\$($(printf '%q' "$GUARD_CMD") begin $timeout \"\$__L\" </dev/null 2>>$q/out)"
+    echo "timeout --kill-after=10 $timeout bash -l $q/cmd </dev/null"
+    echo "__rc=\$?"
+    echo "[ \$__rc = 124 ] && echo \"[mcp-jobs] timeout after $timeout s\" >> $q/out"
+    [ -n "$GUARD_CMD" ] && echo "$(printf '%q' "$GUARD_CMD") end \"\$__G\" </dev/null"
+    [ -n "$JOURNAL_CMD" ] && echo "$(printf '%q' "$JOURNAL_CMD") post job \"\$__L\" >/dev/null 2>&1 </dev/null"
+    echo "date +%s > $q/ended"
+    echo "echo \$__rc > $q/exit"
+  } > "$d/run.sh"
+  chmod 700 "$d/run.sh"
+  if ! systemd-run --quiet --collect --unit="$(unit "$id")" \
+      -p RuntimeMaxSec=$((timeout + 120)) -p "WorkingDirectory=$cwd" \
+      -p "StandardOutput=append:$d/out" -p "StandardError=append:$d/out" \
+      -p KillMode=control-group \
+      --description="MCP job $id" /bin/bash "$d/run.sh"; then
+    echo "systemd-run failed" >&2; rm -rf "$d"; exit 1
+  fi
+  echo "$id"
+}
+
+cmd_list() {
+  local d id n=0
+  printf '%-22s %-8s %-19s %-5s %s\n' ID STATE START EXIT COMMAND
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    d=${d%/}; id=${d##*/}; n=$((n + 1))
+    printf '%-22s %-8s %-19s %-5s %s\n' "$id" "$(state "$id")" "$(human_time "$d/started")" \
+      "$(cat "$d/exit" 2>/dev/null || echo -)" "$(head -c 100 "$d/cmd" | tr '\n' ' ')"
+  done < <(find "$JOBS_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r)
+  [ $n = 0 ] && echo "(no jobs in the last $KEEP_HOURS h)"
+  return 0
+}
+
+cmd_status() {
+  local id=${1:-} d s e
+  valid_id "$id"; d=$JOBS_DIR/$id
+  [ -d "$d" ] || { echo "job $id not found (deleted after $KEEP_HOURS h?)" >&2; exit 3; }
+  s=$(cat "$d/started" 2>/dev/null || echo 0); e=$(cat "$d/ended" 2>/dev/null || date +%s)
+  echo "id=$id"
+  echo "state=$(state "$id")"
+  echo "exit=$(cat "$d/exit" 2>/dev/null)"
+  echo "start=$(human_time "$d/started")"
+  echo "end=$(human_time "$d/ended")"
+  echo "duration_s=$(( s > 0 ? e - s : 0 ))"
+  echo "timeout_s=$(cat "$d/timeout")"
+  echo "cwd=$(cat "$d/cwd")"
+  echo "output_bytes=$(stat -c %s "$d/out")"
+}
+
+cmd_output() {
+  local id=${1:-} off=${2:-0} max=${3:-50000} d size
+  valid_id "$id"; d=$JOBS_DIR/$id
+  [ -d "$d" ] || { echo "job $id not found" >&2; exit 3; }
+  [[ "$off" =~ ^-?[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || { echo "offset/max must be numbers" >&2; exit 2; }
+  size=$(stat -c %s "$d/out")
+  if [ "$off" -lt 0 ]; then off=$(( size + off )); [ $off -lt 0 ] && off=0; fi
+  tail -c +$((off + 1)) "$d/out" | head -c "$max"
+}
+
+cmd_kill() {
+  local id=${1:-}
+  valid_id "$id"
+  if systemctl is-active --quiet "$(unit "$id")"; then
+    systemctl stop "$(unit "$id")"
+    if [ ! -f "$JOBS_DIR/$id/exit" ]; then
+      echo 143 > "$JOBS_DIR/$id/exit"; date +%s > "$JOBS_DIR/$id/ended"
+      echo "[mcp-jobs] stopped by job_kill" >> "$JOBS_DIR/$id/out"
+    fi
+    # the mcp-guard registration expires by itself after timeout + 30 s
+    echo "job $id stopped."
+  else
+    echo "job $id is not running ($(state "$id"))."
+  fi
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  list) cmd_list ;;
+  status) cmd_status "${2:-}" ;;
+  output) cmd_output "${2:-}" "${3:-0}" "${4:-50000}" ;;
+  kill) cmd_kill "${2:-}" ;;
+  prune) prune ;;
+  *) sed -n '2,17p' "$0"; exit 1 ;;
+esac

@@ -1,0 +1,9 @@
+# /etc/mcp-host-shell/mcp-stack.conf  (sourced by bash, optional)
+# One sub-directory per compose stack. Use the same value as STACKS_DIR in .env.
+STACKS_DIR=/opt/stacks
+#STATE=/var/lib/mcp-stack
+#KEEP=5                      # saved states per stack
+#WAIT_SECS=90                # wait for running/healthy after up
+#TRAEFIK_CONTAINER=          # empty = first running container with "traefik" in its image name
+#MAX_SAVE_MB=50
+#SOURCE_BASHRC_EXPORTS=1

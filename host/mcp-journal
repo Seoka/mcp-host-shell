@@ -1,0 +1,182 @@
+#!/bin/bash
+# mcp-journal: change journal for the mcp-host-shell MCP server.
+#
+# A hidden, local-only git repository ($STATE/git, work tree /) over the tracked config paths.
+# Every write of the MCP server (run_command, write_file, edit_file, jobs, stack_up ...) calls
+# `pre` before (changes made outside, e.g. by hand, are committed as "external") and `post` after
+# (a commit with the command as message). So every single change can be looked at and undone.
+# Nothing ever leaves the host: there is no remote.
+#
+#   pre | post <tool> <label>           (used by the MCP server; label from stdin if "-")
+#   list [hours] [search]              changes
+#   show <id>                          diff (values in .env and secret files are masked)
+#   undo <id> [--dry-run] [file...]    undo one change (only if the same lines were not changed
+#                                      again since then); the result is a commit of its own
+#   init
+# Excluded: data, logs, *.bak*, .git, node_modules, files > 1 MiB, plus EXCLUDES.
+#
+# The repository contains copies of tracked files, possibly .env files: hide $STATE from ro-gate.
+# Config: /etc/mcp-host-shell/mcp-journal.conf (override with MCP_JOURNAL_CONF), a bash file.
+# SPDX-License-Identifier: MIT
+set -u
+umask 077
+export LC_ALL=C.UTF-8
+
+# ---- defaults (override in the config file) ----
+STATE=/var/lib/mcp-journal
+# compose stacks (for the hint after an undo); same as STACKS_DIR in mcp-stack.conf
+STACKS_DIR=/opt/stacks
+# config files that are tracked (same idea as TRACK_PATHS in mcp-guard.conf; no data directories)
+TRACK_PATHS=(
+  /opt/stacks /opt/mcp-host-shell /usr/local/bin /var/spool/cron
+  /etc/systemd/system /etc/ssh /etc/nftables.conf /etc/iptables /etc/docker /etc/wireguard
+  /etc/hosts /etc/resolv.conf /etc/sysctl.d /etc/cron.d /etc/crontab /etc/fstab /etc/mcp-host-shell
+)
+# gitignore patterns that are never tracked, one per line (absolute paths start with /)
+EXCLUDES='node_modules/
+.git/
+__pycache__/
+target/
+*.log
+*.bak-*
+*.bak
+*.pyc
+*.sqlite*
+*.db
+'
+# more patterns, e.g. data directories inside stacks: EXTRA_EXCLUDES='/opt/stacks/*/data/'
+EXTRA_EXCLUDES=''
+MAX_FILE_KB=1024
+
+CONF=${MCP_JOURNAL_CONF:-/etc/mcp-host-shell/mcp-journal.conf}
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+export GIT_DIR=$STATE/git GIT_WORK_TREE=/
+export GIT_AUTHOR_NAME=mcp-host-shell GIT_AUTHOR_EMAIL=mcp-host-shell@localhost
+export GIT_COMMITTER_NAME=mcp-host-shell GIT_COMMITTER_EMAIL=mcp-host-shell@localhost
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+G=(git -c core.quotepath=off -c advice.detachedHead=false -c core.autocrlf=false -c gc.auto=0 -c commit.gpgsign=false)
+
+mkdir -p "$STATE"
+exec 8>"$STATE/lock"
+flock 8
+
+paths() { local p; for p in "${TRACK_PATHS[@]}"; do [ -e "$p" ] && echo "$p"; done; }
+
+write_excludes() {
+  local P
+  mkdir -p "$GIT_DIR/info"
+  mapfile -t P < <(paths)
+  { printf '%s\n' "$EXCLUDES" "$EXTRA_EXCLUDES"
+    [ ${#P[@]} -gt 0 ] && find "${P[@]}" -xdev -type f -size +"${MAX_FILE_KB}"k 2>/dev/null | sed 's/[][*?!#]/\\&/g'
+  } > "$GIT_DIR/info/exclude"
+}
+
+commit() { # message -> prints the short id if something was committed
+  local P
+  write_excludes
+  mapfile -t P < <(paths)
+  [ ${#P[@]} -gt 0 ] && "${G[@]}" add -A -- "${P[@]}" 2>/dev/null
+  # deletions of paths that no longer exist
+  "${G[@]}" add -u 2>/dev/null
+  if ! "${G[@]}" diff --cached --quiet; then
+    "${G[@]}" commit -q -m "$1" && "${G[@]}" rev-parse --short=10 HEAD
+  fi
+}
+
+init() {
+  [ -d "$GIT_DIR" ] && return
+  "${G[@]}" init -q
+  "${G[@]}" symbolic-ref HEAD refs/heads/main
+  "${G[@]}" config core.fileMode true
+  write_excludes
+  commit "initial state" >/dev/null
+  "${G[@]}" rev-parse -q --verify HEAD >/dev/null || "${G[@]}" commit -q --allow-empty -m "initial state"
+}
+
+cmd_pre() { init; commit "external: changes outside the MCP server (by hand, cron, packages ...)" >/dev/null; }
+
+cmd_post() { # tool label
+  init
+  local tool=${1:-?} label=${2:-}
+  [ "$label" = - ] && label=$(head -c 3000)
+  commit "$tool: $(printf '%s' "$label" | head -c 3000)"
+}
+
+cmd_list() { # hours search
+  init
+  local h=${1:-48} q=${2:-}
+  [[ "$h" =~ ^[0-9]+$ ]] || { echo "hours must be a number" >&2; exit 2; }
+  local args=(--since="$h hours ago" --date=format:'%Y-%m-%d %H:%M:%S' --format='%h  %ad  %s' --shortstat)
+  [ -n "$q" ] && args+=(-i -F --grep="$q")
+  "${G[@]}" log "${args[@]}" | awk 'NF==0{next} /files? changed/{sub(/^ /,""); print "            " $0; next} {print}' | cut -c1-400
+}
+
+mask_secrets() {
+  # in diff blocks of .env files and files that look like secrets, hide the values
+  awk '
+    /^diff --git/ { secret = ($0 ~ /(\/\.env[^ ]*|secret|token|passw|\.key|\.pem|id_ed25519|id_rsa|credentials)/) }
+    secret && /^[+-][^+-]/ { line=$0; if (index(line, "=") > 0) { sub(/=.*/, "=***", line) } else { line = substr(line,1,1) "***" } print line; next }
+    { print }'
+}
+
+valid() {
+  if ! [[ "${1:-}" =~ ^[0-9a-f]{7,64}$ ]] || ! "${G[@]}" cat-file -e "$1^{commit}" 2>/dev/null; then
+    echo "unknown change id: ${1:-}" >&2; exit 2
+  fi
+}
+
+cmd_show() {
+  init; valid "${1:-}"
+  "${G[@]}" show --stat --format='%h  %ad  %s%n' --date=format:'%Y-%m-%d %H:%M:%S' "$1" | head -60
+  echo
+  "${G[@]}" show --format= --no-color "$1" | mask_secrets | head -c 200000
+}
+
+cmd_undo() {
+  init; valid "${1:-}"
+  # paths are relative to the work tree /, and git reads pathspecs relative to the current directory
+  cd / || exit 1
+  local id=$1; shift
+  local dry='' files=() f day patch errf msg new stacks
+  for f in "$@"; do if [ "$f" = --dry-run ]; then dry=1; else files+=("${f#/}"); fi; done
+  if ! "${G[@]}" rev-parse -q --verify "$id^" >/dev/null; then echo "The initial state cannot be undone." >&2; exit 2; fi
+  cmd_pre
+  patch=$(mktemp); errf=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f '$patch' '$errf'" EXIT
+  if [ ${#files[@]} -gt 0 ]; then "${G[@]}" diff --binary "$id^" "$id" -- "${files[@]}" > "$patch"
+  else "${G[@]}" diff --binary "$id^" "$id" > "$patch"; fi
+  if [ ! -s "$patch" ]; then echo "This change does not touch (the given) files."; exit 0; fi
+  echo "Files:"; "${G[@]}" apply -R --numstat "$patch" 2>/dev/null | awk '{print "  /" $3 "  (+" $2 " -" $1 ")"}'
+  if ! (cd / && "${G[@]}" apply -R --check "$patch" 2>"$errf"); then
+    echo "NOT possible: the files were changed again at the same places since then:"
+    sed 's/^/  /' "$errf"
+    echo "Undo the later changes first (newest first) or adapt by hand."
+    exit 1
+  fi
+  if [ -n "$dry" ]; then echo "Dry run: can be undone cleanly. Nothing changed."; exit 0; fi
+  day=$(date +%F)
+  # keep the current versions (convention .bak-<date>-<reason>)
+  "${G[@]}" apply -R --numstat "$patch" | awk '{print $3}' | while read -r f; do
+    [ -f "/$f" ] && cp -a "/$f" "/$f.bak-$day-undo-$id"
+  done
+  (cd / && "${G[@]}" apply -R "$patch") || { echo "Undo failed." >&2; exit 1; }
+  msg=$("${G[@]}" log -1 --format=%s "$id")
+  new=$(commit "undo $id: $msg")
+  echo "Undone (new change ${new:-none}). Previous versions are kept as <file>.bak-$day-undo-$id."
+  stacks=$("${G[@]}" show --name-only --format= "$id" | grep -F "${STACKS_DIR#/}/" | sed "s#^${STACKS_DIR#/}/##; s#/.*##" | sort -u | tr '\n' ' ')
+  [ -n "$stacks" ] && echo "Stacks concerned (still running with the old state, use stack_up if needed): $stacks"
+  echo "Note: only files were reset - not containers, packages or database contents."
+}
+
+case "${1:-}" in
+  pre) cmd_pre ;;
+  post) cmd_post "${2:-}" "${3:-}" ;;
+  list) cmd_list "${2:-48}" "${3:-}" ;;
+  show) cmd_show "${2:-}" ;;
+  undo) shift; cmd_undo "$@" ;;
+  init) init; echo "ok" ;;
+  *) sed -n '2,20p' "$0"; exit 1 ;;
+esac

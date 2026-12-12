@@ -15,7 +15,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: shellcheck
-        run: shellcheck -x host/ro-gate host/mcp-guard install.sh tests/e2e.sh tests/shell/*.sh
+        run: shellcheck -x host/ro-gate host/mcp-guard host/mcp-jobs host/mcp-stack host/mcp-health host/mcp-journal install.sh tests/e2e.sh tests/shell/*.sh
       - name: ruff
         run: pipx run ruff==0.17.6 check .
       - name: YAML and JSON parse
@@ -28,6 +28,7 @@ jobs:
         run: |
           cp .env.example .env
           cp instructions.example.md instructions.md
+          cp rules.example.md rules.md
           docker compose config -q
       - name: Version and CHANGELOG match
         run: |
@@ -57,8 +58,8 @@ jobs:
         run: |
           pip install -q -r server/requirements.txt -r tests/requirements.txt
           python -m pytest -q --cov
-      - name: Shell tests (ro-gate, mcp-guard, install.sh)
-        run: for t in tests/shell/ro-gate.sh tests/shell/mcp-guard.sh tests/shell/install.sh; do echo "== $t"; bash "$t"; done
+      - name: Shell tests (ro-gate, mcp-guard, host tools, install.sh)
+        run: for t in tests/shell/*.sh; do [ "$t" = tests/shell/lib.sh ] && continue; echo "== $t"; bash "$t"; done
       - name: End-to-end (real SSH, systemd sandbox, docker proxy)
         run: sudo tests/e2e.sh
 

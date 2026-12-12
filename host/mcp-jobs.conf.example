@@ -1,0 +1,6 @@
+# /etc/mcp-host-shell/mcp-jobs.conf  (sourced by bash, optional)
+#JOBS_DIR=/var/lib/mcp-jobs
+#KEEP_HOURS=48
+#GUARD_CMD=/usr/local/bin/mcp-guard       # empty = jobs do not register with mcp-guard
+#JOURNAL_CMD=/usr/local/bin/mcp-journal   # empty = jobs are not recorded in the change journal
+#SOURCE_BASHRC_EXPORTS=1

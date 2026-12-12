@@ -1,0 +1,166 @@
+#!/bin/bash
+# mcp-health: health check of the host in one call, for the MCP tool `health`.
+# Read only. Every line starts with OK, WARN or ERROR; a summary comes last (exit 1 on errors).
+# Runs with the RW key, or inside the ro-gate sandbox when the server is read-only (then the
+# hidden mcp-guard state is skipped).
+#
+# Config: /etc/mcp-host-shell/mcp-health.conf (override with MCP_HEALTH_CONF), a bash file, optional.
+# SPDX-License-Identifier: MIT
+set -u
+export LC_ALL=C.UTF-8
+
+# ---- defaults (override in the config file) ----
+CERT_WARN_DAYS=14
+# where Traefik answers TLS for the certificate check (host names come from router rules)
+TLS_CONNECT=127.0.0.1:443
+# Traefik container; empty = first running container whose image name contains "traefik"
+TRAEFIK_CONTAINER=
+# Last backup: a command that prints the Unix time of the last successful backup, e.g.
+#   BACKUP_TIME_CMD="stat -c %Y /var/backups/last-ok"
+#   BACKUP_TIME_CMD="awk '/^borg_last_archive_timestamp/ {print \$2}' /var/lib/node_exporter/borg.prom"
+# empty = no backup check
+BACKUP_TIME_CMD=
+BACKUP_WARN_MIN=1500
+BACKUP_FAIL_MIN=2900
+# fail2ban container (empty = not checked); a host service is checked with systemctl if FAIL2BAN_SERVICE is set
+FAIL2BAN_CONTAINER=
+FAIL2BAN_SERVICE=
+# files whose size is worth a warning (path:max_megabytes ...)
+LARGE_FILES=()
+GUARD_STATE=/var/lib/mcp-guard
+DISK_WARN=85
+DISK_FAIL=95
+
+CONF=${MCP_HEALTH_CONF:-/etc/mcp-host-shell/mcp-health.conf}
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+
+W=0; F=0
+ok()   { echo "OK     $*"; }
+warn() { echo "WARN   $*"; W=$((W + 1)); }
+fail() { echo "ERROR  $*"; F=$((F + 1)); }
+info() { echo "       $*"; }
+
+echo "== System =="
+read -r l1 l5 l15 _ < /proc/loadavg
+cores=$(nproc)
+if awk -v l="$l5" -v c="$cores" 'BEGIN{exit !(l > c)}'; then warn "load (5 min) $l5 with $cores cores"; else ok "load $l1 / $l5 / $l15 ($cores cores)"; fi
+read -r avail total < <(free -m | awk '/^Mem:/ {print $7, $2}')
+if [ $(( avail * 100 / total )) -lt 10 ]; then warn "memory available only $avail of $total MB"; else ok "memory available $avail of $total MB"; fi
+info "swap used $(free -m | awk '/^Swap:/ {print $3"/"$2}') MB"
+while read -r use target; do
+  p=${use%\%}
+  if [ "$p" -ge "$DISK_FAIL" ]; then fail "disk $target $use used"
+  elif [ "$p" -ge "$DISK_WARN" ]; then warn "disk $target $use used"
+  else ok "disk $target $use used"; fi
+done < <(df -P -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x fuse.sshfs -x nfs -x nfs4 -x cifs 2>/dev/null \
+          | awk 'NR>1 && $2 > 1048576 {print $5, $6}' | sort -u -k2)
+run=$(uname -r)
+if [ -f /var/run/reboot-required ]; then
+  warn "reboot required ($(tr '\n' ' ' < /var/run/reboot-required.pkgs 2>/dev/null | cut -c1-200))"
+elif [ -d /usr/lib/modules ] && ! [ -d "/usr/lib/modules/$run" ]; then
+  warn "reboot required: running kernel $run is no longer installed"
+else
+  ok "kernel $run"
+fi
+failed=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+if [ -n "$failed" ]; then fail "failed systemd units: $failed"; else ok "no failed systemd units"; fi
+info "$(uptime -p 2>/dev/null)"
+
+echo "== Containers =="
+if ! docker info >/dev/null 2>&1; then
+  fail "docker not reachable"
+else
+  total=$(docker ps -q | wc -l)
+  unh=$(docker ps --filter health=unhealthy --format '{{.Names}}' | tr '\n' ' ')
+  rest=$(docker ps -a --filter status=restarting --format '{{.Names}}' | tr '\n' ' ')
+  [ -n "$unh" ] && fail "unhealthy: $unh"
+  [ -n "$rest" ] && fail "restart loop: $rest"
+  dead=$(docker ps -a --filter status=exited -q | xargs -r docker inspect | jq -r '.[]
+    | select(.HostConfig.RestartPolicy.Name == "unless-stopped" or .HostConfig.RestartPolicy.Name == "always")
+    | select(.State.ExitCode != 0) | "\(.Name|ltrimstr("/")) (exit \(.State.ExitCode), since \(.State.FinishedAt[0:16]))"' | tr '\n' ' ')
+  [ -n "$dead" ] && warn "stopped with error: $dead"
+  [ -z "$unh$rest" ] && ok "$total containers running, none unhealthy or in a restart loop"
+  stray=$(docker ps -q | xargs -r docker inspect | jq -r '.[] | select((.Config.Labels["com.docker.compose.project"] // "") == "")
+      | select(.Config.Labels // {} | keys | map(startswith("traefik.")) | any) | .Name | ltrimstr("/")' | tr '\n' ' ')
+  [ -n "$stray" ] && warn "containers without compose that carry Traefik labels: $stray"
+
+  tc=$TRAEFIK_CONTAINER
+  [ -n "$tc" ] || tc=$(docker ps --format '{{.Names}}\t{{.Image}}' | awk -F'\t' 'tolower($2) ~ /traefik/ {print $1; exit}')
+  if [ -n "$tc" ]; then
+    echo "== Traefik ($tc) =="
+    tr_logs=$(docker logs --since 1h "$tc" 2>&1)
+    nerr=$(grep -ciE 'level=error|"level":"error"| ERR ' <<<"$tr_logs")
+    if [ "$nerr" -gt 0 ]; then
+      warn "$nerr error lines in the last hour, most frequent:"
+      grep -iE 'level=error|"level":"error"| ERR ' <<<"$tr_logs" | sed -E 's/^[^ ]+ //; s/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?/<ip>/g' \
+        | cut -c1-220 | sort | uniq -c | sort -rn | head -5 | sed 's/^/         /'
+    else
+      ok "no errors in the Traefik log (1 h)"
+    fi
+    grep -qi 'defined multiple times' <<<"$tr_logs" && fail "Traefik: an object is defined multiple times (routers using it return 404)"
+
+    echo "== Certificates =="
+    # shellcheck disable=SC2016  # backticks are literal in Traefik rules
+    hosts=$(docker ps -q | xargs -r docker inspect | jq -r '.[] | .Config.Labels // {} | to_entries[]
+        | select(.key | test("^traefik\\.http\\.routers\\.[^.]+\\.rule$")) | .value' \
+        | grep -oE 'Host\(`[^`]+`\)' | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -v '\$' | sort -u)
+    nc=0; soon=""
+    for h in $hosts; do
+      end=$(echo | timeout 8 openssl s_client -connect "$TLS_CONNECT" -servername "$h" 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+      [ -z "$end" ] && { soon+="$h(no certificate) "; continue; }
+      days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+      nc=$((nc + 1))
+      [ "$days" -lt "$CERT_WARN_DAYS" ] && soon+="$h(${days}d) "
+    done
+    if [ -n "$soon" ]; then warn "certificates expiring soon or missing: $soon"; else ok "$nc certificates valid for more than $CERT_WARN_DAYS days"; fi
+  fi
+fi
+
+if [ -n "$BACKUP_TIME_CMD" ]; then
+  echo "== Backup =="
+  ts=$(bash -c "$BACKUP_TIME_CMD" 2>/dev/null | head -1)
+  ts=${ts%.*}
+  if [[ "$ts" =~ ^[0-9]+$ ]]; then
+    age=$(( ( $(date +%s) - ts ) / 60 ))
+    if [ "$age" -gt "$BACKUP_FAIL_MIN" ]; then fail "last backup $age min ago ($(date -d "@$ts" '+%F %H:%M'))"
+    elif [ "$age" -gt "$BACKUP_WARN_MIN" ]; then warn "last backup $age min ago"
+    else ok "last backup $age min ago"; fi
+  else
+    warn "time of the last backup unknown (BACKUP_TIME_CMD printed no number)"
+  fi
+fi
+
+for entry in "${LARGE_FILES[@]}"; do
+  f=${entry%:*}; max=${entry##*:}
+  size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  [ "$size" -gt $((max * 1024 * 1024)) ] && warn "$f is $((size / 1024 / 1024)) MB (limit $max MB)"
+done
+
+if [ -n "$FAIL2BAN_CONTAINER$FAIL2BAN_SERVICE" ]; then
+  echo "== fail2ban =="
+  if [ -n "$FAIL2BAN_CONTAINER" ]; then
+    if docker ps --format '{{.Names}}' | grep -qxF "$FAIL2BAN_CONTAINER"; then
+      ok "fail2ban running, $(docker logs --since 24h "$FAIL2BAN_CONTAINER" 2>&1 | grep -c ' Ban ') bans in 24 h"
+    else
+      fail "fail2ban container $FAIL2BAN_CONTAINER is not running"
+    fi
+  fi
+  if [ -n "$FAIL2BAN_SERVICE" ]; then
+    if systemctl is-active --quiet "$FAIL2BAN_SERVICE"; then ok "$FAIL2BAN_SERVICE active"; else fail "$FAIL2BAN_SERVICE not active"; fi
+  fi
+fi
+
+echo "== MCP =="
+if [ -r "$GUARD_STATE/fails" ]; then
+  g=$(cat "$GUARD_STATE/fails")
+  if [ "$g" -gt 0 ]; then warn "mcp-guard: $g failed check(s) in a row"; else ok "mcp-guard: reachable from outside"; fi
+  [ -f "$GUARD_STATE/changeset" ] && info "open change set since $(date -d "@$(grep '^opened=' "$GUARD_STATE/changeset" | cut -d= -f2)" '+%F %T')"
+  systemctl is-active --quiet mcp-guard.timer || fail "mcp-guard.timer is not running"
+else
+  info "mcp-guard state not readable (not installed, or hidden in the read-only sandbox)"
+fi
+info "running MCP jobs: $(systemctl list-units --no-legend --plain 'mcp-job-*' 2>/dev/null | wc -l)"
+
+echo "== Summary: $F error(s), $W warning(s) =="
+[ "$F" = 0 ]

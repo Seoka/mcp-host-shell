@@ -13,8 +13,13 @@
 /srv/mcp-host-shell/ssh
 # .env of this stack (bearer token, secret path)
 /opt/mcp-host-shell/.env
-# mcp-guard snapshots contain copies of .env files
+# state of the host tools: snapshots, the change journal and saved stack states contain copies
+# of .env files; job output and the audit log can contain secrets that commands printed
 /var/lib/mcp-guard
+/var/lib/mcp-journal
+/var/lib/mcp-jobs
+/var/lib/mcp-stack
+/srv/mcp-host-shell/audit
 # examples - adapt to your host:
 #/opt/stacks/traefik/.env
 #/srv/traefik/acme

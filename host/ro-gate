@@ -47,7 +47,15 @@ fi
 # root's SSH keys are always hidden
 hidden+=("-/root/.ssh")
 
-exec systemd-run --pipe --wait --collect --quiet \
+# systemd expands ${VAR} and $VAR in the command line of the unit itself (to empty: the variables
+# are not set there), which breaks commands like 'echo ${PIPESTATUS[0]}'. Versions that know
+# --expand-environment can switch that off.
+extra=()
+if systemd-run --help 2>/dev/null | grep -q -- '--expand-environment'; then
+  extra+=(--expand-environment=no)
+fi
+
+exec systemd-run --pipe --wait --collect --quiet "${extra[@]}" \
   -p ProtectSystem=strict \
   -p ProtectHome=read-only \
   -p PrivateTmp=yes \

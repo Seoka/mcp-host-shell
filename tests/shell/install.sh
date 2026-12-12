@@ -11,6 +11,10 @@ check "mcp-guard installed" [ -x "$D/usr/local/bin/mcp-guard" ]
 check "config dir 700" [ "$(stat -c %a "$D/etc/mcp-host-shell")" = 700 ]
 check "ro-gate.conf 600" [ "$(stat -c %a "$D/etc/mcp-host-shell/ro-gate.conf")" = 600 ]
 check "timer installed" [ -f "$D/etc/systemd/system/mcp-guard.timer" ]
+for t in mcp-jobs mcp-stack mcp-health mcp-journal; do
+  check "$t installed" [ -x "$D/usr/local/bin/$t" ]
+  check "$t.conf created" [ -f "$D/etc/mcp-host-shell/$t.conf" ]
+done
 
 echo "# mine" >> "$D/etc/mcp-host-shell/ro-gate.conf"
 out=$("$ROOT/install.sh" --destdir "$D" 2>/dev/null)
@@ -26,5 +30,6 @@ check "--no-guard skips mcp-guard" [ ! -e "$WORK/n/usr/local/bin/mcp-guard" ]
 
 "$ROOT/install.sh" --destdir "$D" --uninstall >/dev/null 2>&1
 check "uninstall removes scripts" [ ! -e "$D/usr/local/bin/ro-gate" ]
+check "uninstall removes host tools" [ ! -e "$D/usr/local/bin/mcp-jobs" ]
 check "uninstall keeps config" [ -f "$D/etc/mcp-host-shell/ro-gate.conf" ]
 finish

@@ -20,3 +20,26 @@ Longer explanations per release: [RELEASE_NOTES.md](RELEASE_NOTES.md).
   main → develop, release workflow (image, tag, GitHub release with host package and checksums),
   Dependabot.
 - Versioning with `tools/version.py` (`-develop` suffix on develop).
+- New read-only tools: `read_multiple_files`, `search_text`, `find_files`, `container_logs`,
+  `stack_status`, `audit_log`, `health`.
+- Background jobs (`job_start`, `job_status`, `job_list`, `job_kill`, host script `mcp-jobs`):
+  commands that take longer than the client's 240 s limit run as systemd units.
+- Compose stacks with guard rails (`stack_check`, `stack_up`, `stack_rollback`, host script
+  `mcp-stack`): refuses duplicate Traefik names with a different configuration, saves files and
+  images before every `up`, waits for healthy, shows new Traefik errors.
+- Change journal (`changes_list`, `change_show`, `change_undo`, host script `mcp-journal`): every
+  write is a commit in a local git repository; undo exactly one change.
+- Audit log of every tool call (JSONL per hour, kept `AUDIT_KEEP_HOURS`, default 48).
+- Blocklist for dangerous commands and write paths (configurable: `BLOCKLIST`,
+  `BLOCKLIST_DISABLE`, `BLOCKLIST_FILE`, `BLOCKED_WRITE_PATHS_EXTRA`).
+- Health check `mcp-health` (load, memory, disks, reboot, failed units, containers, Traefik,
+  certificates, optional backup age and fail2ban, mcp-guard, jobs).
+- Prompts `new_service`, `investigate_outage`, `update_service` and resources `host://rules`,
+  `host://stacks`, `host://changes`; house rules from `rules.md` (`RULES_FILE`).
+- Structured results for `run_command`, `run_ro` and the job tools; write tools report errors with
+  `isError`.
+- `run_command` and `run_ro` are limited to 230 s by default (was 3600 s / 300 s): claude.ai aborts
+  longer calls anyway; use `job_start`.
+- `ro-gate`: `--expand-environment=no` where systemd supports it, so `${VAR}` in commands reaches
+  bash instead of being replaced by systemd with an empty string.
+- `ssh`: the SSH process is killed when the client cancels a call.
