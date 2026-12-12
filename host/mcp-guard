@@ -23,6 +23,7 @@
 #           pause <minutes> | resume | confirm (mark the open change set as good)
 #
 # Config: /etc/mcp-host-shell/mcp-guard.conf (override with MCP_GUARD_CONF), a bash file.
+# SPDX-License-Identifier: MIT
 set -u
 umask 077
 export LC_ALL=C
@@ -33,6 +34,9 @@ LOG_DIR=/var/log/mcp-guard
 FAIL_LIMIT=5          # failed one-minute checks in a row before a rollback
 QUIET_SECS=180        # seconds without writes before a state counts as good
 KEEP_SNAPSHOTS=30
+# after a rollback: probe up to VERIFY_TRIES times, VERIFY_SLEEP seconds apart
+VERIFY_TRIES=6
+VERIFY_SLEEP=20
 # .env of the MCP stack: MCP_HOSTNAME and MCP_SECRET_PATH are read from it
 MCP_ENV_FILE=/opt/mcp-host-shell/.env
 # public IPv4 of this host; empty = detect from the default route
@@ -322,7 +326,7 @@ do_rollback() { # mode(live|dry) reason   (caller holds the lock)
   if [ "$mode" = live ]; then
     echo "--- verification ---"
     local r
-    for _ in 1 2 3 4 5 6; do sleep 20; if r=$(probe); then break; fi; done
+    for _ in $(seq "$VERIFY_TRIES"); do sleep "$VERIFY_SLEEP"; if r=$(probe); then break; fi; done
     echo "MCP reachable: $r"
   fi
   echo "=== end $(ts) ==="

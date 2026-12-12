@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """mcp-host-shell: shell access to a Linux/Docker host for Claude (claude.ai custom connector).
 
 One MCP server, two SSH keys to the same host:
@@ -65,6 +66,18 @@ Check the current state before changing running services; announce destructive s
 """
 
 
+def load_version() -> str:
+    """Version from the VERSION file next to this script (image) or in the repository root."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "VERSION", here.parent / "VERSION"):
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()
+    return "0.0.0"
+
+
+__version__ = load_version()
+
+
 def load_instructions() -> str:
     """Server instructions for the model: MCP_INSTRUCTIONS_FILE > MCP_INSTRUCTIONS > default."""
     path = os.environ.get("MCP_INSTRUCTIONS_FILE", "").strip()
@@ -75,7 +88,7 @@ def load_instructions() -> str:
 
 log = logging.getLogger("mcp-host-shell")
 
-mcp = MCPServer(name=SERVER_NAME, instructions=load_instructions())
+mcp = MCPServer(name=SERVER_NAME, version=__version__, instructions=load_instructions())
 
 
 def guarded(cmd: str, label: str, timeout: int) -> str:
@@ -141,9 +154,9 @@ async def read_remote(path: str, key: str) -> tuple[int, str, str]:
     return code, out.decode(errors="replace"), err.decode(errors="replace")
 
 
-async def write_remote(path: str, content: str) -> tuple[int, str]:
+async def write_remote(path: str, content: str, tool: str = "write_file") -> tuple[int, str]:
     p = shlex.quote(path)
-    cmd = guarded(f"mkdir -p -- \"$(dirname -- {p})\" && cat > {p}", f"write_file {path}", 60)
+    cmd = guarded(f"mkdir -p -- \"$(dirname -- {p})\" && cat > {p}", f"{tool} {path}", 60)
     code, _, err = await ssh(cmd, stdin=content.encode(), timeout=90, key=RW_KEY)
     return code, err.decode(errors="replace")
 
@@ -258,7 +271,7 @@ async def edit_file(
         audit("edit_file", f"{path} ({count} matches, aborted)", 1, started)
         hint = "" if count == 0 else "; make it unique or set replace_all"
         return f"Aborted: old_string occurs {count} times{hint}."
-    code, err = await write_remote(path, text.replace(old_string, new_string))
+    code, err = await write_remote(path, text.replace(old_string, new_string), tool="edit_file")
     audit("edit_file", f"{path} ({count} replacement(s))", code, started)
     return f"Error while writing (exit {code}): {err.strip()}" if code else f"{count} replacement(s) in {path}."
 
@@ -285,6 +298,7 @@ if __name__ == "__main__":
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     log.propagate = False
+    log.info("mcp-host-shell %s, write tools %s", __version__, "on" if ENABLE_WRITE_TOOLS else "off")
     mcp.run(
         "streamable-http",
         host=LISTEN_HOST,

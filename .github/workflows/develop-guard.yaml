@@ -1,0 +1,109 @@
+# Guard for develop: every new commit on develop must be
+#   (a) the merge commit of a merged pull request,
+#   (b) a pure merge of main (sync-develop.yaml): two parents, the second is in main, and the
+#       content is exactly what git itself produces when merging develop and main, or
+#   (c) a pure version commit (sync-develop.yaml): one parent, only the line in VERSION changed.
+# Anything else (including a force push) fails and opens an issue. Background: the deploy key for
+# the automatic merge main -> develop is an exception in the ruleset and could technically push
+# any commit to develop. This guard makes that visible.
+name: develop guard
+
+on:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  guard:
+    name: Check develop commits
+    runs-on: ubuntu-latest
+    env:
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.event.after }}
+      FORCED: ${{ github.event.forced }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commits
+        run: |
+          set -eu
+          git fetch origin main
+          bad=""
+          if [ "$FORCED" = "true" ]; then
+            bad="force push ($BEFORE -> $AFTER)"
+          fi
+          if [ -z "$bad" ] && ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # new branch or unknown predecessor: only check the last commit
+            range="$AFTER^!"
+          else
+            range="$BEFORE..$AFTER"
+          fi
+          for c in $(git rev-list --first-parent "$range"); do
+            [ -n "$bad" ] && break
+            # (a) merge commit of a merged PR
+            pr=$(gh api "repos/$REPO/commits/$c/pulls" \
+                  --jq "[.[] | select(.merge_commit_sha == \"$c\" and .merged_at != null)] | length")
+            if [ "$pr" != "0" ]; then
+              echo "ok  $c  PR merge"
+              continue
+            fi
+            # shellcheck disable=SC2046  # the hash list is meant to be split
+            set -- $(git rev-list --parents -n1 "$c")
+            # (c) pure version commit
+            if [ "$#" -eq 2 ]; then
+              others=$(git diff --name-only "$2" "$c" | grep -v -x 'VERSION' || true)
+              lines=$(git diff -U0 "$2" "$c" | grep -E '^[+-]' | grep -v -E '^(\+\+\+|---) ' \
+                        | grep -v -E '^[+-][0-9]+\.[0-9]+\.[0-9]+(-develop)?$' || true)
+              if [ -z "$others" ] && [ -z "$lines" ] && [ -n "$(git diff --name-only "$2" "$c")" ]; then
+                echo "ok  $c  pure version commit"
+                continue
+              fi
+              bad="$c is neither a PR merge nor a merge of main nor a pure version commit"
+              break
+            fi
+            # (b) pure merge of main
+            if [ "$#" -ne 3 ]; then
+              bad="$c is neither a PR merge nor a merge of main (parents: $(( $# - 1 )))"
+              break
+            fi
+            p1=$2 p2=$3
+            if ! git merge-base --is-ancestor "$p2" origin/main; then
+              bad="$c: second parent $p2 is not in main"
+              break
+            fi
+            out=$(git merge-tree --write-tree "$p1" "$p2" 2>/dev/null) || {
+              bad="$c: merging $p2 would conflict, so the commit is not a pure merge"
+              break
+            }
+            want=$(printf '%s\n' "$out" | head -n1)
+            have=$(git rev-parse "$c^{tree}")
+            if [ "$want" != "$have" ]; then
+              bad="$c: content differs from the pure merge (extra changes)"
+              break
+            fi
+            echo "ok  $c  merge of main ($p2)"
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::$bad"
+            echo "BAD=$bad" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "All new develop commits are PR merges, pure merges of main or pure version commits."
+      - name: Open an issue on violation
+        if: failure()
+        env:
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="develop: unexpected push (${AFTER:0:7})"
+          if [ "$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number --jq length)" = "0" ]; then
+            gh issue create -R "$REPO" --title "$title" \
+              --body "A commit landed on develop that is neither a PR merge, a pure merge of main nor a pure version commit: ${BAD:-see run}. Run: $RUN. Please check, and remove the deploy key (Settings -> Deploy keys) if needed."
+          fi

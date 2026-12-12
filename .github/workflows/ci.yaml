@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: shellcheck
+        run: shellcheck -x host/ro-gate host/mcp-guard install.sh tests/e2e.sh tests/shell/*.sh
+      - name: ruff
+        run: pipx run ruff==0.17.6 check .
+      - name: YAML and JSON parse
+        run: |
+          for f in docker-compose.yml examples/traefik/docker-compose.yml .github/dependabot.yml .github/workflows/*.yaml; do
+            python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$f"
+          done
+          for f in .github/rulesets/*.json; do python3 -m json.tool "$f" > /dev/null; done
+      - name: Compose file with the example .env
+        run: |
+          cp .env.example .env
+          cp instructions.example.md instructions.md
+          docker compose config -q
+      - name: Version and CHANGELOG match
+        run: |
+          v="$(python3 tools/version.py get)"
+          case "$v" in
+            *-develop)
+              # develop: new entries go under "## Unreleased", the number comes with the release
+              echo "develop version $v" ;;
+            *)
+              grep -q "^## $v\$" CHANGELOG.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+              grep -q "^## $v" RELEASE_NOTES.md || { echo "RELEASE_NOTES.md has no section for $v"; exit 1; } ;;
+          esac
+      - name: Secret scan (whole history)
+        run: |
+          docker run --rm -v "$PWD:/repo" -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0="*" \
+            zricethezav/gitleaks:v8.30.1 git /repo --redact --no-banner
+
+  test:
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Unit tests (coverage at least 85 %)
+        run: |
+          pip install -q -r server/requirements.txt -r tests/requirements.txt
+          python -m pytest -q --cov
+      - name: Shell tests (ro-gate, mcp-guard, install.sh)
+        run: for t in tests/shell/ro-gate.sh tests/shell/mcp-guard.sh tests/shell/install.sh; do echo "== $t"; bash "$t"; done
+      - name: End-to-end (real SSH, systemd sandbox, docker proxy)
+        run: sudo tests/e2e.sh
+
+  arm64:
+    # aarch64 (e.g. Raspberry Pi 4, ARM cloud servers): build the image natively
+    runs-on: ubuntu-24.04-arm
+    needs: lint
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image (arm64)
+        run: docker build -q -f server/Dockerfile --build-arg VERSION="$(cat VERSION)" -t mcp-host-shell:arm64 .
+      - name: Architecture and start
+        run: |
+          arch="$(docker run --rm --entrypoint uname mcp-host-shell:arm64 -m)"
+          [ "$arch" = "aarch64" ] || { echo "image is $arch, not aarch64"; exit 1; }
+          docker run --rm --entrypoint python mcp-host-shell:arm64 -c 'import sys; sys.path.insert(0, "/app"); import server; print(server.__version__)'

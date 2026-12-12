@@ -2,7 +2,11 @@
 # All site-specific values come from .env (see .env.example). Nothing in this file is secret.
 services:
   mcp:
-    build: ./server
+    # Release image; "docker compose up -d --build" builds from source instead.
+    image: ghcr.io/seoka/mcp-host-shell:${MCP_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: server/Dockerfile
     restart: unless-stopped
     read_only: true
     tmpfs:
