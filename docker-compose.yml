@@ -30,11 +30,28 @@ services:
       MCP_GUARD_CMD: ${MCP_GUARD_CMD-/usr/local/bin/mcp-guard}
       MAX_OUTPUT_CHARS: ${MAX_OUTPUT_CHARS:-100000}
       MCP_INSTRUCTIONS_FILE: /app/instructions.md
+      MCP_RULES_FILE: /app/rules.md
+      # host tools (empty = feature off), see README
+      MCP_JOBS_CMD: ${MCP_JOBS_CMD-/usr/local/bin/mcp-jobs}
+      MCP_STACK_CMD: ${MCP_STACK_CMD-/usr/local/bin/mcp-stack}
+      MCP_HEALTH_CMD: ${MCP_HEALTH_CMD-/usr/local/bin/mcp-health}
+      MCP_JOURNAL_CMD: ${MCP_JOURNAL_CMD-/usr/local/bin/mcp-journal}
+      STACKS_DIR: ${STACKS_DIR:-/opt/stacks}
+      AUDIT_DIR: /audit
+      AUDIT_KEEP_HOURS: ${AUDIT_KEEP_HOURS:-48}
+      # blocklist: write_file/edit_file refuse these paths; the MCP keys themselves are always in it
+      BLOCKED_WRITE_PATHS: "/root/.ssh/:${SSH_KEY_DIR:?}/${BLOCKED_WRITE_PATHS_EXTRA:+:${BLOCKED_WRITE_PATHS_EXTRA}}"
+      BLOCKLIST: ${BLOCKLIST:-true}
+      BLOCKLIST_DISABLE: ${BLOCKLIST_DISABLE:-}
     volumes:
       # private keys + known_hosts, readable by root only (see README)
       - "${SSH_KEY_DIR:?set SSH_KEY_DIR in .env}:/run/ssh:ro"
       # text the model gets as server instructions (describe your host here)
       - "${INSTRUCTIONS_FILE:-./instructions.md}:/app/instructions.md:ro"
+      # house rules for the prompts and the host://rules resource
+      - "${RULES_FILE:-./rules.md}:/app/rules.md:ro"
+      # audit log of every tool call (JSONL per hour, kept AUDIT_KEEP_HOURS); hide it in ro-gate.conf
+      - "${AUDIT_HOST_DIR:-/srv/mcp-host-shell/audit}:/audit"
       - "/etc/localtime:/etc/localtime:ro"
     labels:
       traefik.enable: true

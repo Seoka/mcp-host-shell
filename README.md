@@ -6,7 +6,9 @@
 
 A small, self-hosted [MCP](https://modelcontextprotocol.io) server that gives Claude (claude.ai custom
 connector) shell access to **your own Linux server**, with a strict split between read-only and
-write access, and a dead-man switch that undoes changes if they lock you out.
+write access, background jobs for long commands, compose stacks with guard rails, a change
+journal that can undo single changes, an audit log, and a dead-man switch that undoes changes if
+they lock you out.
 
 > **Authorship:** This project was written 100 % by Claude (Anthropic's AI model), at the request
 > of and in collaboration with the repository owner. Author: **Seoka (Claude)**. Every line of
@@ -22,18 +24,44 @@ write access, and a dead-man switch that undoes changes if they lock you out.
 | Tool | Access | What it does |
 |---|---|---|
 | `read_file` | read-only | read a text file with line numbers (offset/limit) |
+| `read_multiple_files` | read-only | read up to 30 files in one call |
 | `list_dir` | read-only | `ls -la` of a directory |
+| `search_text` | read-only | `grep -rnIE` over a file or directory (skips binaries, `.git`, `node_modules`, `*.bak*`) |
+| `find_files` | read-only | find files by name, with size and modification time |
 | `run_ro` | read-only | run a bash command inside a read-only sandbox (pipes, grep, `docker ps/inspect/logs`) |
+| `container_logs` | read-only | logs of a container, with time range and filter |
+| `stack_status` | read-only | overview of all compose stacks, or the containers of one |
+| `audit_log` | read-only | what was done through this server in the last hours, also from earlier conversations |
+| `health` | read-only¹ | host health in one call: load, memory, disks, reboot, failed units, containers, Traefik errors, certificates, last backup, mcp-guard, jobs |
+| `stack_check` | read-only¹ | compose file valid, no Traefik name defined twice with a different configuration, network label |
+| `job_status` / `job_list` | read-only¹ | state, exit code and output of background jobs |
+| `changes_list` / `change_show` | read-only¹ | the change journal: every write as one change, with diff (secrets masked) |
 | `run_command` | write | run a bash command with full rights |
 | `write_file` | write | create/overwrite a file |
 | `edit_file` | write | replace an exact string in a file (unique match or `replace_all`) |
+| `job_start` / `job_kill` | write | run a command as a background job (for anything over ~3 minutes), stop it |
+| `stack_up` | write | `docker compose up -d` with guard rails: check, save state, wait for healthy, show new Traefik errors |
+| `stack_rollback` | write | back to the files and images before a `stack_up` |
+| `change_undo` | write | undo exactly one change to files, everything else stays |
+
+¹ only reads, but uses the RW key (needs root-only state). In read-only mode (`ENABLE_WRITE_TOOLS=false`)
+only the read-only tools exist, `health` then runs inside the sandbox.
+
+Prompts: `new_service`, `investigate_outage`, `update_service` (fixed procedures that include your
+house rules). Resources: `host://rules` (your house rules), `host://stacks` (live stack overview),
+`host://changes` (writes in the last 24 h).
 
 - Tools carry MCP annotations (`readOnlyHint` / `destructiveHint`), so clients can allow the
   read-only tools permanently and ask before every write.
+- Command results come with structured content (`exit_code`, `duration_s`, `timeout`, `truncated`, ...);
+  the output itself is only in the text, so it does not count twice against the client's limit.
 - Stateless streamable HTTP transport, JSON responses (works with claude.ai custom connectors).
 - Output is truncated to `MAX_OUTPUT_CHARS` (claude.ai accepts roughly 150,000 characters per
-  tool result and aborts tool calls after about 240 s).
-- Every call is logged (tool, exit code, duration, command) to the container log.
+  tool result and aborts tool calls after about 240 s, so `run_command` and `run_ro` are limited to
+  230 s and anything longer goes to `job_start`).
+- Every call is logged (tool, exit code, duration, command) to the container log and to an audit
+  log on the host (JSONL per hour, kept 48 h by default).
+- A blocklist refuses some dangerous commands before they reach the host (see below).
 - Server instructions for the model come from a Markdown file you write
   (`instructions.md`), so the model knows how your host is organised.
 
@@ -41,18 +69,19 @@ write access, and a dead-man switch that undoes changes if they lock you out.
 
 ```
 claude.ai ──HTTPS──▶ Traefik ──▶ mcp container ──SSH──▶ host
-          (IP allowlist,          (Python,        ├─ RW key: normal root shell
-           secret path,            no secrets      └─ RO key: forced command ro-gate
-           bearer header)          except keys)        └─ systemd-run read-only sandbox
+          (IP allowlist,          (Python,        ├─ RW key: normal root shell, host tools
+           secret path,            no secrets      │   (mcp-jobs, mcp-stack, mcp-health, mcp-journal)
+           bearer header)          except keys)    └─ RO key: forced command ro-gate
+                                                        └─ systemd-run read-only sandbox
                                                             └─ docker via read-only socket proxy
 
 host: mcp-guard.timer (every minute) ──HTTPS via public IP──▶ Traefik ──▶ /guard-health
       └─ 5 failures in a row while a change set is open ─▶ roll back to the last good snapshot
 ```
 
-The container itself has no Docker socket and no host mounts besides the SSH keys. It reaches
-the host over a tiny dedicated Docker network (`/29`); the keys are only accepted from that
-subnet (`from="..."` in `authorized_keys`).
+The container itself has no Docker socket and no host mounts besides the SSH keys (read-only)
+and the audit directory. It reaches the host over a tiny dedicated Docker network (`/29`); the
+keys are only accepted from that subnet (`from="..."` in `authorized_keys`).
 
 ## Security model
 
@@ -80,6 +109,18 @@ subnet (`from="..."` in `authorized_keys`).
    changed files are restored, new containers are stopped and affected compose stacks are
    restarted. Nothing is deleted. After a rollback the next write tool call shows a notice to the
    model. `mcp-guard pause <minutes>` allows intended outages.
+
+5. **Blocklist** (safety net against mistakes, **not** a security boundary): `run_command` and
+   `job_start` refuse commands such as `docker volume rm/prune`, `docker system prune`,
+   `compose down -v`, `docker run` with Traefik labels, `mkfs`/`dd` to disks, flushing the firewall,
+   stopping Docker/SSH/mcp-guard, deleting backup archives (`borg prune`, `restic forget`),
+   `crontab -r`, recursive `chmod/chown` on system directories, `rm -r` on system, stack or data
+   directories, and changes to `authorized_keys` or the server's own keys. `write_file` and
+   `edit_file` refuse `BLOCKED_WRITE_PATHS`. A determined model can get around a regex list; it is
+   there to stop accidents. The model is told to ask you instead.
+6. **Change journal and audit log:** every write is a commit in a local git repository on the
+   host (never pushed anywhere) and an entry in the audit log, so you can see afterwards what was
+   done and undo single changes.
 
 What this does **not** protect against: a model (or someone with your bearer token *and* an
 allowed IP) using the RW tools to do damage that does not break reachability. Keep backups.
@@ -120,6 +161,7 @@ cd /opt/mcp-host-shell
 cp .env.example .env && chmod 600 .env
 sed -i "s/^MCP_VERSION=.*/MCP_VERSION=$V/" .env
 cp instructions.example.md instructions.md      # describe your host for the model
+cp rules.example.md rules.md                    # your house rules (prompts, host://rules)
 # fill in .env: MCP_HOSTNAME, HOST_PUBLIC_IP, subnet, ...
 sed -i "s/^MCP_SECRET_PATH=.*/MCP_SECRET_PATH=$(openssl rand -hex 32)/" .env
 sed -i "s/^MCP_BEARER_TOKEN=.*/MCP_BEARER_TOKEN=$(openssl rand -hex 32)/" .env
@@ -153,21 +195,35 @@ If a host firewall is active, allow SSH from the container subnet, e.g.
 ./install.sh                # or: ./install.sh --no-guard  (without the dead-man switch)
 ```
 
-This installs `ro-gate` and `mcp-guard` to `/usr/local/bin`, creates
-`/etc/mcp-host-shell/{ro-gate,mcp-guard}.conf` from the templates (existing files are never
-overwritten; a new template lands next to them as `*.new`) and enables `mcp-guard.timer`.
+This installs `ro-gate`, `mcp-guard` and the host tools `mcp-jobs`, `mcp-stack`, `mcp-health`
+and `mcp-journal` to `/usr/local/bin`, creates `/etc/mcp-host-shell/<name>.conf` from the
+templates (existing files are never overwritten; a new template lands next to them as `*.new`)
+and enables `mcp-guard.timer`.
 `./install.sh --help` shows the options; `./install.sh --uninstall` removes scripts and units.
 
 Edit **`/etc/mcp-host-shell/ro-gate.conf`** and list every path that contains secrets: SSH keys,
 every `.env` file, ACME/TLS keys, password stores, backup credentials, `SSH_KEY_DIR`, this
 stack's `.env` and `/var/lib/mcp-guard`. Globs are not expanded. `ro-gate` refuses to run if the
-file is missing. Check the result afterwards with the `run_ro` tool (e.g. `cat` a hidden file
+file is missing. Also hide the state of the host tools (`/var/lib/mcp-journal`,
+`/var/lib/mcp-jobs`, `/var/lib/mcp-stack`) and the audit directory: the journal and saved stack
+states contain copies of `.env` files, job output and the audit log may contain secrets that
+commands printed. Check the result afterwards with the `run_ro` tool (e.g. `cat` a hidden file
 must fail).
 
 Edit **`/etc/mcp-host-shell/mcp-guard.conf`**: `MCP_ENV_FILE`, and `TRACK_PATHS` (your compose
 stacks, scripts and the configuration that decides whether the server stays reachable).
 
-Without the dead-man switch (`--no-guard`) set `MCP_GUARD_CMD=` (empty) in `.env`.
+Edit **`/etc/mcp-host-shell/mcp-stack.conf`** and **`mcp-journal.conf`**: `STACKS_DIR` (one
+directory per compose stack; the same value as `STACKS_DIR` in `.env`) and the journal's
+`TRACK_PATHS` (configuration only, no data directories; `EXTRA_EXCLUDES` for data inside stacks).
+`mcp-health.conf` is optional: `BACKUP_TIME_CMD` (how to find the time of the last backup),
+fail2ban, certificate warning days. `mcp-jobs.conf` usually needs no change.
+
+Create the audit directory: `install -d -m 700 /srv/mcp-host-shell/audit` (= `AUDIT_HOST_DIR`).
+
+Without the dead-man switch (`--no-guard`) set `MCP_GUARD_CMD=` (empty) in `.env`. Any host tool
+can be switched off the same way (`MCP_JOBS_CMD=`, `MCP_STACK_CMD=`, `MCP_HEALTH_CMD=`,
+`MCP_JOURNAL_CMD=`); its tools then disappear.
 
 ### 4. Start
 
@@ -193,8 +249,11 @@ Add a custom connector (*Customize → Connectors → Add custom connector*, or 
   [Anthropic's docs](https://claude.com/docs/connectors/custom/add-unlisted). Without it, drop
   the `Header(...)` part of the router rule and rely on IP allowlist + secret path.
 
-In the connector's tool permissions you can set `read_file`, `list_dir` and `run_ro` to
-*always allow* and keep *ask* for the write tools.
+In the connector's tool permissions you can set the read-only tools to *always allow* and keep
+*ask* for the write tools.
+
+Note: claude.ai reads the tool list when a conversation starts. After an update that changes
+tools, start a new conversation; an old one keeps the old tool schemas.
 
 ## Configuration reference
 
@@ -217,10 +276,48 @@ Container (`.env`, passed through `docker-compose.yml`):
 | `MAX_OUTPUT_CHARS` | `100000` | truncation of tool output |
 | `MCP_SERVER_NAME` | `host-shell` | server name shown to clients |
 | `INSTRUCTIONS_FILE` | `./instructions.md` | instructions for the model |
+| `RULES_FILE` | `./rules.md` | house rules for the prompts and `host://rules` |
+| `STACKS_DIR` | `/opt/stacks` | one sub-directory per compose stack (also in `mcp-stack.conf`) |
+| `AUDIT_HOST_DIR` / `AUDIT_KEEP_HOURS` | `/srv/mcp-host-shell/audit` / `48` | audit log on the host |
+| `MCP_JOBS_CMD` / `MCP_STACK_CMD` / `MCP_HEALTH_CMD` / `MCP_JOURNAL_CMD` | `/usr/local/bin/mcp-*` | host tools; empty = off |
+| `BLOCKLIST` | `true` | `false` switches the blocklist off |
+| `BLOCKLIST_DISABLE` | – | comma-separated rule names to switch off (e.g. `backup-delete`) |
+| `BLOCKED_WRITE_PATHS_EXTRA` | – | more paths `write_file`/`edit_file` refuse (`:`-separated) |
 
 Further variables understood by `server.py`: `SHELL_PRELUDE` (default loads `export` lines from
 `~/.bashrc` because non-interactive shells skip it; empty disables), `MAX_FILE_BYTES`,
-`RUN_RO_MAX_TIMEOUT`, `RUN_COMMAND_MAX_TIMEOUT`, `SSH_RW_KEY`, `SSH_RO_KEY`, `SSH_KNOWN_HOSTS`.
+`RUN_RO_MAX_TIMEOUT` / `RUN_COMMAND_MAX_TIMEOUT` (default 230 s, just below claude.ai's limit),
+`SSH_RW_KEY`, `SSH_RO_KEY`, `SSH_KNOWN_HOSTS`, `BLOCKLIST_FILE` (own rules, one per line:
+`name | regex | reason`), `PROTECTED_DIRS` / `PROTECTED_PARENTS` (`:`-separated, for the
+`rm -r` rule), `MCP_RULES` (rules inline instead of a file).
+
+## Host tools
+
+| Script | Used by | State |
+|---|---|---|
+| `mcp-jobs` | `job_*`, `stack_up`, `stack_rollback` | `/var/lib/mcp-jobs/<id>` (kept 48 h) |
+| `mcp-stack` | `stack_*` | `/var/lib/mcp-stack/<stack>/<state>` (last 5), images tagged `mcp-rollback/<stack>-<service>:<state>` |
+| `mcp-health` | `health` | – |
+| `mcp-journal` | every write tool, `changes_list`, `change_show`, `change_undo` | `/var/lib/mcp-journal/git` |
+
+**Background jobs** run as transient systemd units `mcp-job-<id>` with a hard timeout, so they keep
+running when the client gives up after 240 s. Each job registers with `mcp-guard` (a running job
+keeps the change set open) and is recorded as one change in the journal.
+
+**stack_up** refuses to start a stack if one of its Traefik routers, middlewares or services is
+already defined by another running container with a *different* configuration: Traefik drops
+both definitions in that case and every router using the name returns 404. It also checks
+`traefik.docker.network` (needed when a routed service has more than one network) and warns about
+containers without compose that carry Traefik labels. Only names are printed, never label values.
+
+**The change journal** is a git repository with work tree `/` over `TRACK_PATHS`. Before every
+write, changes made outside the server (by hand, cron, packages) are committed as "external";
+after it, the write becomes one commit with the command as message. `change_undo` reverses exactly
+one commit if the same lines were not changed again since then (otherwise it says so and changes
+nothing); the current versions are kept as `<file>.bak-<date>-undo-<id>`. Only files are reset:
+restart containers with `stack_up` afterwards. It never leaves the host.
+
+You can also use the scripts by hand, e.g. `mcp-journal list 24`, `mcp-stack status`, `mcp-health`.
 
 ## mcp-guard commands
 
@@ -274,9 +371,9 @@ and checks: [.github/rulesets/README.md](.github/rulesets/README.md).
 ```bash
 pip install -r server/requirements.txt -r tests/requirements.txt
 python -m pytest --cov                   # unit tests, coverage at least 85 %
-for t in tests/shell/ro-gate.sh tests/shell/mcp-guard.sh tests/shell/install.sh; do bash "$t"; done
+for t in tests/shell/*.sh; do [ "$t" = tests/shell/lib.sh ] || bash "$t"; done
 pipx run ruff==0.17.6 check .
-shellcheck -x host/ro-gate host/mcp-guard install.sh tests/e2e.sh tests/shell/*.sh
+shellcheck -x host/ro-gate host/mcp-guard host/mcp-jobs host/mcp-stack host/mcp-health host/mcp-journal install.sh tests/e2e.sh tests/shell/*.sh
 sudo tests/e2e.sh                        # end to end on a throwaway systemd host (changes it!)
 LISTEN_HOST=127.0.0.1 MCP_GUARD_CMD= python server/server.py   # run locally
 ```

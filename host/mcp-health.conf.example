@@ -1,0 +1,14 @@
+# /etc/mcp-host-shell/mcp-health.conf  (sourced by bash, optional)
+#CERT_WARN_DAYS=14
+#TLS_CONNECT=127.0.0.1:443
+#TRAEFIK_CONTAINER=
+# Unix time of the last successful backup; empty = no backup check. Examples:
+#BACKUP_TIME_CMD="stat -c %Y /var/backups/last-ok"
+#BACKUP_TIME_CMD="awk '/^borg_last_archive_timestamp/ {print \$2}' /var/lib/node_exporter/borg.prom"
+#BACKUP_WARN_MIN=1500
+#BACKUP_FAIL_MIN=2900
+#FAIL2BAN_CONTAINER=fail2ban
+#FAIL2BAN_SERVICE=fail2ban
+#LARGE_FILES=(/var/log/backup.log:1024)
+#DISK_WARN=85
+#DISK_FAIL=95

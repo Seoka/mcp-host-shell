@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Installs the host part of mcp-host-shell: ro-gate, mcp-guard, their config files and the
-# systemd timer. Run as root from an unpacked release or a git checkout.
+# Installs the host part of mcp-host-shell: ro-gate, mcp-guard, the host tools (mcp-jobs,
+# mcp-stack, mcp-health, mcp-journal), their config files and the systemd timer.
+# Run as root from an unpacked release or a git checkout.
 #
 #   ./install.sh                 install / update (configs are never overwritten)
 #   ./install.sh --no-guard      without the mcp-guard timer
@@ -25,11 +26,12 @@ while [ $# -gt 0 ]; do
     --destdir) DESTDIR=$2; shift 2 ;;
     --no-guard) GUARD=0; shift ;;
     --uninstall) MODE=uninstall; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
+TOOLS="mcp-jobs mcp-stack mcp-health mcp-journal"
 BIN="$DESTDIR$PREFIX/bin"
 CONF="$DESTDIR$CONFDIR"
 UNITS="$DESTDIR/etc/systemd/system"
@@ -46,9 +48,10 @@ fi
 if [ "$MODE" = uninstall ]; then
   if systemctl_live; then systemctl disable --now mcp-guard.timer 2>/dev/null || true; fi
   rm -f "$BIN/ro-gate" "$BIN/mcp-guard" "$UNITS/mcp-guard.service" "$UNITS/mcp-guard.timer"
+  for t in $TOOLS; do rm -f "$BIN/$t"; done
   if systemctl_live; then systemctl daemon-reload; fi
-  say "removed ro-gate, mcp-guard and the systemd units."
-  say "kept: $CONFDIR, /var/lib/mcp-guard, /var/log/mcp-guard and the authorized_keys entries (remove by hand)."
+  say "removed ro-gate, mcp-guard, $TOOLS and the systemd units."
+  say "kept: $CONFDIR, /var/lib/mcp-*, /var/log/mcp-guard and the authorized_keys entries (remove by hand)."
   exit 0
 fi
 
@@ -59,8 +62,8 @@ if command -v systemd-run >/dev/null; then
 else
   warn "systemd-run not found: ro-gate needs systemd"
 fi
-for c in jq curl docker sha256sum flock; do
-  command -v "$c" >/dev/null || warn "$c not found (needed by mcp-guard)"
+for c in jq curl docker sha256sum flock git openssl; do
+  command -v "$c" >/dev/null || warn "$c not found (needed by mcp-guard and the host tools)"
 done
 
 # --- files ---
@@ -77,6 +80,10 @@ install_conf() { # src dst
   fi
 }
 install_conf "$SRC/host/ro-gate.conf.example" "$CONF/ro-gate.conf"
+for t in $TOOLS; do
+  install -m 755 "$SRC/host/$t" "$BIN/$t"
+  install_conf "$SRC/host/$t.conf.example" "$CONF/$t.conf"
+done
 
 if [ "$GUARD" = 1 ]; then
   install -m 755 "$SRC/host/mcp-guard" "$BIN/mcp-guard"
@@ -97,5 +104,6 @@ say "Installed $(cat "$SRC/VERSION" 2>/dev/null || echo '?') to $DESTDIR$PREFIX/
 say "Next steps (see README.md):"
 say "  1. list every secret path in $CONFDIR/ro-gate.conf"
 [ "$GUARD" = 1 ] && say "  2. set MCP_ENV_FILE and TRACK_PATHS in $CONFDIR/mcp-guard.conf"
+say "     set STACKS_DIR / TRACK_PATHS in $CONFDIR/mcp-stack.conf and mcp-journal.conf"
 say "  3. add the two SSH keys to /root/.ssh/authorized_keys (examples/authorized_keys.example)"
 say "  4. docker compose up -d   in the directory with docker-compose.yml and .env"

@@ -1,0 +1,16 @@
+# /etc/mcp-host-shell/mcp-journal.conf  (sourced by bash)
+# The journal is a local git repository over these paths. Keep data directories out: only
+# configuration, compose files and scripts. The repository holds copies of tracked files, so
+# hide STATE from ro-gate (ro-gate.conf).
+#STATE=/var/lib/mcp-journal
+STACKS_DIR=/opt/stacks
+TRACK_PATHS=(
+  /opt/stacks /opt/mcp-host-shell /usr/local/bin /var/spool/cron
+  /etc/systemd/system /etc/ssh /etc/nftables.conf /etc/iptables /etc/docker /etc/wireguard
+  /etc/hosts /etc/resolv.conf /etc/sysctl.d /etc/cron.d /etc/crontab /etc/fstab /etc/mcp-host-shell
+)
+# gitignore patterns on top of the defaults (logs, *.bak*, .git, node_modules, databases)
+EXTRA_EXCLUDES='/opt/stacks/*/data/
+/opt/stacks/*/db/
+'
+#MAX_FILE_KB=1024

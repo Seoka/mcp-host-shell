@@ -8,3 +8,4 @@ __pycache__/
 instructions.md
 dist/
 .coverage
+rules.md
