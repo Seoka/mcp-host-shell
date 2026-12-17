@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased – First packaged release
+## 0.1.0 – First packaged release
 
 mcp-host-shell gives Claude (claude.ai custom connector) shell access to your own Linux/Docker
 host: read-only tools in a systemd sandbox that hides your secrets, optional write tools, and the
@@ -34,6 +34,9 @@ Many more tools (23 in total), all optional and configurable:
   Docker/SSH, changing this server's SSH access, ...). A safety net, not a security boundary.
 - **Prompts** for adding a service, investigating an outage and updating a service, using your
   house rules from `rules.md`.
+- **Small answers**: every tool answer is limited to `MAX_OUTPUT_CHARS` (default 5,000 characters,
+  about 1,500 tokens). Long output keeps its start and end with a note that points the model to
+  `grep`, `tail` or `offset`; answers are plain text only, so every client sees the output once.
 
 ### Upgrade
 
@@ -52,4 +55,6 @@ New since the first source version:
   to `/etc/mcp-host-shell/ro-gate.conf`.
 - `run_command`/`run_ro` now stop after 230 s by default; raise `RUN_COMMAND_MAX_TIMEOUT` /
   `RUN_RO_MAX_TIMEOUT` if your client waits longer.
+- `MAX_OUTPUT_CHARS` now limits the whole answer and defaults to 5,000 (was 100,000 per stream);
+  set it in `.env` if you want more.
 - start a new conversation in claude.ai so it loads the new tool list.
