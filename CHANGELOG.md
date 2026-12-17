@@ -3,7 +3,7 @@
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 Longer explanations per release: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-## Unreleased
+## 0.1.0
 
 - Every tool answer is limited to `MAX_OUTPUT_CHARS` as a whole (new default 5,000 characters,
   about 1,500 tokens; was 100,000 per stream). The truncation note points to grep/tail/offset;
