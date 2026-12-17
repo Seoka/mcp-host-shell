@@ -12,6 +12,8 @@ Start or update stacks with stack_up (checks duplicate Traefik names, saves the 
 undo with stack_rollback.
 Check the current state before changing running services (health, stack_status); announce destructive steps first.
 Test containers NEVER get Traefik labels.
+Every answer is limited to about 1,500 tokens. Never print unbounded output (cat, docker logs, journalctl):
+always use tail -n 50, head, grep, --since or offset/limit. When an answer says "truncated", ask for the part you need.
 Blocklist: some dangerous commands are refused. If one is really needed, ask the owner; do not work around it.
 audit_log shows what was done through this server in the last 48 h (also from earlier conversations).
 Change journal: every write is recorded; changes_list, change_show (diff), change_undo (undo exactly one change).

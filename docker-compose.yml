@@ -28,7 +28,7 @@ services:
       SSH_PORT: ${SSH_PORT:-22}
       ENABLE_WRITE_TOOLS: ${ENABLE_WRITE_TOOLS:-true}
       MCP_GUARD_CMD: ${MCP_GUARD_CMD-/usr/local/bin/mcp-guard}
-      MAX_OUTPUT_CHARS: ${MAX_OUTPUT_CHARS:-100000}
+      MAX_OUTPUT_CHARS: ${MAX_OUTPUT_CHARS:-5000}
       MCP_INSTRUCTIONS_FILE: /app/instructions.md
       MCP_RULES_FILE: /app/rules.md
       # host tools (empty = feature off), see README

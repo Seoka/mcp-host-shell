@@ -5,6 +5,12 @@ Longer explanations per release: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Unreleased
 
+- Every tool answer is limited to `MAX_OUTPUT_CHARS` as a whole (new default 5,000 characters,
+  about 1,500 tokens; was 100,000 per stream). The truncation note points to grep/tail/offset;
+  `read_file` and `read_multiple_files` cut at whole lines, `job_status` reads at most the limit,
+  `container_logs` shows the last 50 lines by default.
+- Tool answers are plain text only (no `structured_content`, no output schema), so clients that
+  prefer structured content still see the output, and nothing is sent twice.
 - First packaged release.
 - Container image on GitHub Container Registry (`ghcr.io/seoka/mcp-host-shell`, amd64 and
   arm64); `docker-compose.yml` uses it, `--build` still builds from source.

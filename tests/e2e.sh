@@ -98,9 +98,6 @@ rpc() { # method params-json -> result json
 call() { # tool args-json -> text
   rpc tools/call "{\"name\":\"$1\",\"arguments\":$2}" | jq -r '.result.content[0].text // .error.message // .'
 }
-call_json() { # tool args-json -> structured result
-  rpc tools/call "{\"name\":\"$1\",\"arguments\":$2}" | jq -c '.result.structuredContent // .error // .'
-}
 expect() { # description text needle
   if grep -qF -- "$3" <<<"$2"; then ok "$1"; else fail "$1"; printf '      got: %s\n' "$(head -c 600 <<<"$2")"; fi
 }
@@ -140,7 +137,7 @@ expect "read_multiple_files reports errors" "$out" "Error (exit 1)"
 expect "variables reach bash (ro-gate --expand-environment=no)" "$(call run_ro '{"command":"x=abc; echo ${x}-${#x}"}')" "abc-3"
 expect "search_text" "$(call search_text '{"pattern":"docker_host","path":"/etc/mcp-host-shell"}')" "ro-gate.conf:"
 expect "find_files" "$(call find_files '{"name":"*.conf","path":"/etc/mcp-host-shell"}')" "mcp-stack.conf"
-expect "container_logs" "$(call container_logs '{"container":"mhs-e2e","since":"10m"}')" "mcp-host-shell $(cat "$ROOT/VERSION")"
+expect "container_logs" "$(call container_logs '{"container":"mhs-e2e","since":"10m","filter":"mcp-host-shell"}')" "mcp-host-shell $(cat "$ROOT/VERSION")"
 expect "health summary" "$(call health '{}')" "== Summary:"
 
 echo "== write tools"
@@ -167,17 +164,17 @@ if [ "$(cat /root/e2e-dir/f.txt)" = "a b a" ]; then ok "file content restored"; 
 expect_not "journal hidden from run_ro" "$(call run_ro '{"command":"ls -A /var/lib/mcp-journal"}')" "git"
 
 echo "== background jobs"
-job=$(call_json job_start '{"command":"echo job-$((40+2)); exit 3","wait_s":30}')
-expect "job finished" "$job" '"state":"done"'
-expect "job exit code" "$job" '"exit_code":3'
+job=$(call job_start '{"command":"echo job-$((40+2)); exit 3","wait_s":30}')
+expect "job finished" "$job" ": done"
+expect "job exit code" "$job" ", exit 3,"
 expect "job output" "$job" "job-42"
-jid=$(jq -r .id <<<"$job")
+jid=$(head -1 <<<"$job" | sed -E 's/^Job ([^:]+):.*/\1/')
 expect "job_list" "$(call job_list '{}')" "$jid"
-long=$(call_json job_start '{"command":"sleep 120","wait_s":0}')
-lid=$(jq -r .id <<<"$long")
-expect "long job running" "$long" '"state":"running"'
+long=$(call job_start '{"command":"sleep 120","wait_s":0}')
+lid=$(head -1 <<<"$long" | sed -E 's/^Job ([^:]+):.*/\1/')
+expect "long job running" "$long" ": running"
 expect "job_kill" "$(call job_kill "{\"id\":\"$lid\"}")" "stopped"
-expect "killed job has exit 143" "$(call_json job_status "{\"id\":\"$lid\"}")" '"exit_code":143'
+expect "killed job has exit 143" "$(call job_status "{\"id\":\"$lid\"}")" ", exit 143,"
 
 echo "== stacks"
 call write_file "{\"path\":\"$STACKS/demo/compose.yml\",\"content\":\"services:\\n  app:\\n    image: alpine:3.22\\n    command: sleep 3600\\n\"}" >/dev/null

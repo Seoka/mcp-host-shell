@@ -160,11 +160,14 @@ def test_format_read_paging(monkeypatch):
 
 
 def test_format_run_and_truncate(monkeypatch):
-    srv = load(monkeypatch, MAX_OUTPUT_CHARS="20")
-    out = srv.format_run(124, b"x" * 100, b"err", 5)
+    srv = load(monkeypatch, MAX_OUTPUT_CHARS="1000")
+    out = srv.format_run(124, b"x" * 5000, b"err", 5)
     assert "exit_code: 124" in out and "(timeout after 5s - use job_start" in out
-    assert "80 characters truncated" in out
+    assert "truncated:" in out and "of 5000 characters left out" in out and len(out) <= 1000
     assert "--- stderr ---\nerr" in out
+    big = "\n".join(f"l{i}" for i in range(3000))
+    read = srv.format_read(0, big, "", 1, 2000)
+    assert len(read) <= 1000 and "continue with offset=" in read
 
 
 def test_edit_file(monkeypatch):
