@@ -132,12 +132,25 @@ def test_audit_disabled(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_run_result_structured(monkeypatch):
-    srv = load(monkeypatch, MAX_OUTPUT_CHARS="10")
-    res = srv.run_result(0, b"x" * 50, b"", 5, 0.0)
-    assert res.structured_content["exit_code"] == 0
-    assert res.structured_content["stdout_chars"] == 50 and res.structured_content["truncated"] is True
-    assert "x" * 50 not in res.content[0].text
+def test_run_result_limited(monkeypatch):
+    srv = load(monkeypatch, MAX_OUTPUT_CHARS="1000")
+    out = "\n".join(f"line {i}" for i in range(2000)).encode()
+    res = srv.run_result(0, out, b"E" * 5000, 5, 0.0)
+    t = res.content[0].text
+    assert res.structured_content is None
+    assert t.startswith("exit_code: 0") and f"stdout {len(out)} / stderr 5000 characters" in t
+    assert len(t) <= 1000 and "truncated:" in t and "--- stderr ---" in t
+    assert "line 1999" in t   # the end of the output is kept
+
+
+def test_every_tool_answer_is_limited(monkeypatch):
+    srv = load(monkeypatch, MAX_OUTPUT_CHARS="1000")
+    tools = run(srv.mcp.list_tools())
+    assert all(not getattr(t, "output_schema", None) and not getattr(t, "outputSchema", None) for t in tools)
+    big = "x" * 50000
+    assert len(srv.limit_result(big)) <= 1000
+    res = srv.limit_result(srv.txt(big))
+    assert len(res.content[0].text) <= 1000 and "truncated:" in res.content[0].text
 
 
 def test_read_multiple_files(monkeypatch):
@@ -213,9 +226,9 @@ def test_job_start_and_status(monkeypatch, tmp_path):
     assert start["cmd"].startswith("/j start ") and start["cmd"].endswith(" 120 /src") and start["stdin"] == b"make all"
     job_id = start["cmd"].split()[2]
     assert srv.valid_job_id(job_id)
-    assert res.structured_content["state"] == "done" and res.structured_content["exit_code"] == 0
+    assert "done, exit 0" in text(res)
     assert "--- output ---\nhello" in text(res)
-    assert fake.calls[2]["cmd"] == f"/j output {job_id} 0 30000"
+    assert fake.calls[2]["cmd"] == f"/j output {job_id} 0 {srv.JOB_BYTES}"
     assert srv.audit_entries(1)[0]["job"] == job_id
 
 
@@ -226,7 +239,7 @@ def test_job_status_running_and_paging(monkeypatch):
     res = run(srv.job_status("20261212-040000-ab12", offset=10, max_bytes=3))
     t = text(res)
     assert "running" in t and "Still running" in t and "shown from byte 10" in t and "more output from byte 13" in t
-    assert res.structured_content["exit_code"] is None
+    assert "exit" not in t.split("\n")[0]
     assert text(run(srv.job_status("nope"))) == "Invalid job id."
     monkeypatch.setattr(srv, "ssh", FakeSSH([(3, b"", b"job not found")]))
     res = run(srv.job_status("20261212-040000-ab12"))
@@ -243,7 +256,7 @@ def test_job_wait_polls(monkeypatch):
 
     monkeypatch.setattr(srv.asyncio, "sleep", no_sleep)
     res = run(srv.job_status("20261212-040000-ab12", wait_s=30))
-    assert res.structured_content["state"] == "done" and len(fake.calls) == 4
+    assert "done" in text(res) and len(fake.calls) == 4
 
 
 def test_job_start_failure_list_kill(monkeypatch):

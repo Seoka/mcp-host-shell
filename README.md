@@ -53,12 +53,16 @@ house rules). Resources: `host://rules` (your house rules), `host://stacks` (liv
 
 - Tools carry MCP annotations (`readOnlyHint` / `destructiveHint`), so clients can allow the
   read-only tools permanently and ask before every write.
-- Command results come with structured content (`exit_code`, `duration_s`, `timeout`, `truncated`, ...);
-  the output itself is only in the text, so it does not count twice against the client's limit.
+- Every answer is plain text and is sent once (no structured copy): some clients, Claude Code among
+  them, show only structured content when there is any, and a second copy would cost tokens twice.
+  Command results start with `exit_code`, duration and the size of stdout and stderr.
 - Stateless streamable HTTP transport, JSON responses (works with claude.ai custom connectors).
-- Output is truncated to `MAX_OUTPUT_CHARS` (claude.ai accepts roughly 150,000 characters per
-  tool result and aborts tool calls after about 240 s, so `run_command` and `run_ro` are limited to
-  230 s and anything longer goes to `job_start`).
+- Every tool answer as a whole is limited to `MAX_OUTPUT_CHARS` (default 5,000 characters, about
+  1,500 tokens), so an unfiltered `cat`, `docker logs` or `journalctl` cannot eat the model's usage
+  limit. Long output keeps its start and end and says how much was left out, pointing the model to
+  `grep`, `tail`, `head` or `offset`/`limit`; `read_file` stops at a line and names the next `offset`.
+  claude.ai aborts tool calls after about 240 s, so `run_command` and `run_ro` are limited to 230 s
+  and anything longer goes to `job_start`.
 - Every call is logged (tool, exit code, duration, command) to the container log and to an audit
   log on the host (JSONL per hour, kept 48 h by default).
 - A blocklist refuses some dangerous commands before they reach the host (see below).
@@ -273,7 +277,7 @@ Container (`.env`, passed through `docker-compose.yml`):
 | `ENABLE_WRITE_TOOLS` | `true` | `false` = read-only server |
 | `MCP_GUARD_CMD` | `/usr/local/bin/mcp-guard` | empty = no dead-man switch |
 | `SSH_TARGET` / `SSH_PORT` | `root@host.internal` / `22` | SSH destination |
-| `MAX_OUTPUT_CHARS` | `100000` | truncation of tool output |
+| `MAX_OUTPUT_CHARS` | `5000` | upper bound for every tool answer (about 1,500 tokens) |
 | `MCP_SERVER_NAME` | `host-shell` | server name shown to clients |
 | `INSTRUCTIONS_FILE` | `./instructions.md` | instructions for the model |
 | `RULES_FILE` | `./rules.md` | house rules for the prompts and `host://rules` |

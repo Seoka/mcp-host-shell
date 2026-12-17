@@ -19,6 +19,7 @@ All settings come from environment variables, see .env.example and README.md.
 """
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -64,7 +65,9 @@ SSH_DIR = os.environ.get("SSH_DIR", "/run/ssh")
 RW_KEY = os.environ.get("SSH_RW_KEY", f"{SSH_DIR}/id_ed25519")
 RO_KEY = os.environ.get("SSH_RO_KEY", f"{SSH_DIR}/id_ed25519_ro")
 KNOWN_HOSTS = os.environ.get("SSH_KNOWN_HOSTS", f"{SSH_DIR}/known_hosts")
-MAX_OUTPUT_CHARS = int(os.environ.get("MAX_OUTPUT_CHARS", "100000"))
+# Upper bound for EVERY tool answer as a whole (not per stream). The default of 5,000 characters is roughly
+# 1,500 tokens: an unfiltered log or file costs little, and the truncation note points to grep/tail/offset.
+MAX_OUTPUT_CHARS = int(os.environ.get("MAX_OUTPUT_CHARS", "5000"))
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 * 1024)))
 # claude.ai waits at most 240 s for a tool result; anything longer belongs in job_start.
 RUN_RO_MAX_TIMEOUT = int(os.environ.get("RUN_RO_MAX_TIMEOUT", "230"))
@@ -106,6 +109,9 @@ backups, scans, large downloads) with job_start and look at it with job_status.
 Start or update compose stacks with stack_up (checks duplicate Traefik names, saves the state, waits for healthy);
 undo with stack_rollback. Every write is recorded in a change journal: changes_list, change_show, change_undo.
 Check the current state before changing running services (health, stack_status); announce destructive steps first.
+Every answer is limited to MAX_OUTPUT_CHARS characters (default about 1,500 tokens). Never print unbounded output
+(cat, docker logs, journalctl): use tail -n 50, head, grep, --since or offset/limit; when an answer says
+"truncated", ask for the part you need.
 A blocklist refuses some dangerous commands (deleting volumes, prune, disks, flushing the firewall, changing this
 server's SSH access ...). If such a command is really needed, ask the server owner; do not work around it.
 """
@@ -215,12 +221,50 @@ async def ssh(remote_cmd: str, stdin: bytes | None = None, timeout: float = 60, 
     return proc.returncode, out, err
 
 
+TRUNCATION_NOTE = ("\n\n[... truncated: {n} of {total} characters left out (answers are limited to {max} characters). "
+                   "Ask for what you need: grep, tail -n, head -n, sed -n 'a,bp', --since or offset/limit ...]\n\n")
+
+
 def truncate(text: str, limit: int | None = None) -> str:
+    """Cut to at most `limit` characters including the note: start and end, at line boundaries."""
     limit = MAX_OUTPUT_CHARS if limit is None else limit
     if len(text) <= limit:
         return text
-    half = limit // 2
-    return f"{text[:half]}\n\n[... {len(text) - limit} characters truncated ...]\n\n{text[-half:]}"
+    probe = TRUNCATION_NOTE.format(n=len(text), total=len(text), max=MAX_OUTPUT_CHARS)
+    room = max(limit - len(probe), 200)
+    head_n, tail_n = room * 2 // 5, room - room * 2 // 5   # the end gets more room: errors are usually there
+    head, tail = text[:head_n], text[len(text) - tail_n:]
+    if "\n" in head[head_n // 2:]:
+        head = head[: head.rfind("\n")]
+    if "\n" in tail[: tail_n // 2]:
+        tail = tail[tail.find("\n") + 1:]
+    note = TRUNCATION_NOTE.format(n=len(text) - len(head) - len(tail), total=len(text), max=MAX_OUTPUT_CHARS)
+    return f"{head}{note}{tail}"
+
+
+def limit_result(result):
+    """Safety net for every tool answer: all text content together stays within MAX_OUTPUT_CHARS."""
+    if isinstance(result, str):
+        return truncate(result)
+    if isinstance(result, CallToolResult):
+        texts = [c for c in result.content if isinstance(c, TextContent)]
+        if sum(len(c.text) for c in texts) > MAX_OUTPUT_CHARS:
+            share = MAX_OUTPUT_CHARS // max(len(texts), 1)
+            content = [TextContent(text=truncate(c.text, share)) if isinstance(c, TextContent) else c
+                       for c in result.content]
+            result = result.model_copy(update={"content": content})
+    return result
+
+
+def tool(annotations: ToolAnnotations):
+    """Like mcp.tool, but every answer goes through limit_result(). structured_output=False sends the text
+    once (otherwise a str result is also sent as {"result": ...}, which doubles the tokens)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            return limit_result(await fn(*args, **kwargs))
+        return mcp.tool(annotations=annotations, structured_output=False)(wrapper)
+    return deco
 
 
 def txt(text: str, error: bool = False) -> CallToolResult:
@@ -412,31 +456,25 @@ def blocked_result(tool: str, detail: str, reason: str, started: float) -> CallT
                "or change the blocklist. Do not work around it.", True)
 
 
-# --- Structured results ---
-
-class RunResult(BaseModel):
-    # the output itself is only in the text content (not twice: claude.ai accepts ~150,000 characters)
-    exit_code: int = Field(description="exit code (124 = timeout)")
-    stdout_chars: int
-    stderr_chars: int
-    duration_s: float
-    timeout: bool = False
-    truncated: bool = Field(False, description="output was truncated")
-
+# --- Command results ---
+# Text only, no structured_content: some clients (Claude Code) show only structured_content when it is
+# present, and sending the output twice would halve the answer limit.
 
 def run_result(code: int, out: bytes, err: bytes, timeout_seconds: int, started: float) -> CallToolResult:
     so, se = out.decode(errors="replace"), err.decode(errors="replace")
-    to, te = truncate(so), truncate(se)
-    res = RunResult(exit_code=code, stdout_chars=len(so), stderr_chars=len(se),
-                    duration_s=round(time.monotonic() - started, 1), timeout=code == 124, truncated=(to != so or te != se))
-    parts = [f"exit_code: {code}"]
+    head = f"exit_code: {code}, duration: {time.monotonic() - started:.1f}s, stdout {len(so)} / stderr {len(se)} characters"
     if code == 124:
-        parts.append(f"(timeout after {timeout_seconds}s" + (" - use job_start for longer commands)" if HAS_JOBS else ")"))
+        head += f"\n(timeout after {timeout_seconds}s" + (" - use job_start for longer commands)" if HAS_JOBS else ")")
+    budget = MAX_OUTPUT_CHARS - len(head) - 40
+    # stderr gets at most a third when stdout needs the rest; room one stream does not use goes to the other
+    te = truncate(se, max(budget - len(so), budget // 3)) if se else ""
+    to = truncate(so, budget - len(te)) if so else ""
+    parts = [head]
     if to:
         parts.append(f"--- stdout ---\n{to}")
     if te:
         parts.append(f"--- stderr ---\n{te}")
-    return CallToolResult(content=[TextContent(text="\n".join(parts))], structured_content=res.model_dump())
+    return CallToolResult(content=[TextContent(text="\n".join(parts))])
 
 
 def format_run(code: int, out: bytes, err: bytes, timeout_seconds: int) -> str:
@@ -468,10 +506,19 @@ def format_read(code: int, text: str, err: str, offset: int, limit: int) -> str:
         return f"Error (exit {code}): {err.strip()}"
     lines = text.splitlines()
     selected = lines[offset - 1 : offset - 1 + limit]
-    body = "\n".join(f"{n:6d}\t{line}" for n, line in enumerate(selected, start=offset))
-    shown_to = offset - 1 + len(selected)
+    # line by line up to the answer limit; very long single lines are cut
+    budget, rows = MAX_OUTPUT_CHARS - 200, []
+    for n, line in enumerate(selected, start=offset):
+        row = f"{n:6d}\t{line[:1000]}" + (f" [... line cut, {len(line)} characters]" if len(line) > 1000 else "")
+        if budget - len(row) - 1 < 0 and rows:
+            break
+        budget -= len(row) + 1
+        rows.append(row)
+    body = "\n".join(rows)
+    shown_to = offset - 1 + len(rows)
     if shown_to < len(lines):
-        body += f"\n[... lines {offset}-{shown_to} of {len(lines)}; continue with offset]"
+        body += (f"\n[... lines {offset}-{shown_to} of {len(lines)} (answer limit {MAX_OUTPUT_CHARS} characters); "
+                 f"continue with offset={shown_to + 1} or search with search_text/grep]")
     return body or "(empty file)"
 
 
@@ -486,7 +533,7 @@ async def host_text(cmd: str, key: str, timeout: int = 120) -> tuple[int, str]:
 
 # --- Read only (RO key, host sandbox ro-gate) ---
 
-@mcp.tool(annotations=ro("Read file"))
+@tool(ro("Read file"))
 async def read_file(
     path: Annotated[str, Field(description="Absolute path on the host")],
     offset: Annotated[int, Field(ge=1, description="First line (1-based)")] = 1,
@@ -499,7 +546,7 @@ async def read_file(
     return format_read(code, text, err, offset, limit)
 
 
-@mcp.tool(annotations=ro("Read several files"))
+@tool(ro("Read several files"))
 async def read_multiple_files(
     paths: Annotated[list[str], Field(min_length=1, max_length=30, description="Absolute paths (at most 30)")],
     limit: Annotated[int, Field(ge=1, le=5000, description="Maximum number of lines per file")] = 400,
@@ -516,6 +563,7 @@ async def read_multiple_files(
     audit("read_multiple_files", " ".join(paths), code, started)
     chunks = out.decode(errors="replace").split(marker + "\n")[1:]
     parts = []
+    per_file = max(MAX_OUTPUT_CHARS // len(paths) - 80, 300)
     for p, chunk in zip(paths, chunks, strict=False):
         body, _, rc = chunk.rpartition("\n" + marker + "rc=")
         rc = rc.strip()
@@ -524,16 +572,23 @@ async def read_multiple_files(
             parts.append(f"===== {p} =====\nError (exit {rc}): {body.strip()}")
             continue
         lines = body.splitlines()
-        shown = "\n".join(f"{n:6d}\t{line}" for n, line in enumerate(lines[:limit], start=1))
-        if len(lines) > limit:
-            shown += f"\n[... cut after {limit} lines; read the rest with read_file(offset=...)]"
+        rows, room = [], per_file
+        for n, line in enumerate(lines[:limit], start=1):
+            row = f"{n:6d}\t{line[:500]}"
+            if room - len(row) - 1 < 0 and rows:
+                break
+            room -= len(row) + 1
+            rows.append(row)
+        shown = "\n".join(rows)
+        if len(rows) < len(lines):
+            shown += f"\n[... cut after {len(rows)} lines (answer limit); read the rest with read_file(offset={len(rows) + 1})]"
         parts.append(f"===== {p} =====\n{shown or '(empty file)'}")
     if len(chunks) < len(paths):
         parts.append(f"Error: only {len(chunks)} of {len(paths)} files read. {err.decode(errors='replace').strip()}")
     return truncate("\n\n".join(parts))
 
 
-@mcp.tool(annotations=ro("List directory"))
+@tool(ro("List directory"))
 async def list_dir(
     path: Annotated[str, Field(description="Absolute path on the host")] = "/root",
 ) -> str:
@@ -549,7 +604,7 @@ async def list_dir(
 EXCLUDE_DIRS = ["node_modules", ".git", "__pycache__", "target", "venv", ".venv"]
 
 
-@mcp.tool(annotations=ro("Search text in files"))
+@tool(ro("Search text in files"))
 async def search_text(
     pattern: Annotated[str, Field(description="Regular expression (grep -E)")],
     path: Annotated[str, Field(description="File or directory (recursive)")] = STACKS_DIR,
@@ -579,7 +634,7 @@ async def search_text(
     return truncate(text)
 
 
-@mcp.tool(annotations=ro("Find files"))
+@tool(ro("Find files"))
 async def find_files(
     name: Annotated[str, Field(description="Name pattern, e.g. '*.yml' or 'docker-compose*'")],
     path: Annotated[str, Field(description="Start directory")] = STACKS_DIR,
@@ -602,12 +657,12 @@ async def find_files(
     return text
 
 
-@mcp.tool(annotations=ro("Run read-only command"))
+@tool(ro("Run read-only command"))
 async def run_ro(
     command: Annotated[str, Field(description="Bash command; runs read-only inside the host sandbox")],
     cwd: Annotated[str, Field(description="Working directory")] = "/root",
     timeout_seconds: Annotated[int, Field(ge=1, le=RUN_RO_MAX_TIMEOUT, description="Abort after this many seconds")] = 120,
-) -> Annotated[CallToolResult, RunResult]:
+) -> CallToolResult:
     """Run a bash command READ ONLY (host sandbox: file system read-only, secrets hidden, docker read-only through a proxy). For pipes, grep, docker inspect, analysis. Writes fail with 'read-only file system'."""
     started = time.monotonic()
     code, out, err = await ssh(shell_command(command, cwd, timeout_seconds), timeout=timeout_seconds + 15, key=RO_KEY)
@@ -615,12 +670,12 @@ async def run_ro(
     return run_result(code, out, err, timeout_seconds, started)
 
 
-@mcp.tool(annotations=ro("Container logs"))
+@tool(ro("Container logs"))
 async def container_logs(
     container: Annotated[str, Field(description="Container name")],
     since: Annotated[str, Field(description="Period like 10m, 2h, 1d or a time like 2026-12-04T10:00")] = "1h",
     filter: Annotated[str | None, Field(description="Only lines matching this pattern (grep -iE)")] = None,
-    max_lines: Annotated[int, Field(ge=1, le=5000, description="The last N (matching) lines")] = 300,
+    max_lines: Annotated[int, Field(ge=1, le=5000, description="The last N (matching) lines; the answer is limited anyway")] = 50,
 ) -> str:
     """Show the logs of a container (stdout and stderr, with timestamps), optionally filtered. Read only."""
     started = time.monotonic()
@@ -706,7 +761,7 @@ async def run_command(
     command: Annotated[str, Field(description="Bash command; runs on the host as the SSH user")],
     cwd: Annotated[str, Field(description="Working directory")] = "/root",
     timeout_seconds: Annotated[int, Field(ge=1, le=RUN_COMMAND_MAX_TIMEOUT, description="Abort after this many seconds")] = 120,
-) -> Annotated[CallToolResult, RunResult]:
+) -> CallToolResult:
     """Run a bash command on the host with full rights and return exit code, stdout and stderr.
 
     Not interactive (no TTY): commands that wait for input run into the timeout.
@@ -774,6 +829,10 @@ class JobResult(BaseModel):
     output_from: int = Field(0, description="byte position where `output` starts")
 
 
+# job output per answer, leaving room for the header lines (answer limit MAX_OUTPUT_CHARS)
+JOB_BYTES = max(MAX_OUTPUT_CHARS - 500, 500)
+
+
 def new_job_id() -> str:
     alphabet = string.ascii_lowercase + string.digits
     return datetime.now().strftime("%Y%m%d-%H%M%S-") + "".join(secrets.choice(alphabet) for _ in range(4))
@@ -827,7 +886,7 @@ async def job_wait(job_id: str, wait_s: int, offset: int, max_bytes: int) -> Cal
         if isinstance(info, str):
             return txt(info, True)
         if info.state != "running" or time.monotonic() >= deadline:
-            return CallToolResult(content=[TextContent(text=job_text(info))], structured_content=info.model_dump())
+            return txt(job_text(info))
         await asyncio.sleep(min(3.0, max(0.5, deadline - time.monotonic())))
 
 
@@ -839,7 +898,7 @@ async def start_job(command: str, cwd: str, timeout_minutes: int, wait_s: int, t
     audit(tool, detail, code, started, write=True, job=job_id)
     if code != 0:
         return txt(f"Starting the job failed (exit {code}): {(err or out).decode(errors='replace').strip()}", True)
-    return await job_wait(job_id, wait_s, -30000, 30000)
+    return await job_wait(job_id, wait_s, -JOB_BYTES, JOB_BYTES)
 
 
 async def job_start(
@@ -847,7 +906,7 @@ async def job_start(
     cwd: Annotated[str, Field(description="Working directory")] = "/root",
     timeout_minutes: Annotated[int, Field(ge=1, le=720, description="Hard runtime limit")] = 60,
     wait_s: Annotated[int, Field(ge=0, le=200, description="Wait this long for the end before answering")] = 20,
-) -> Annotated[CallToolResult, JobResult]:
+) -> CallToolResult:
     """Start a command as a background job (systemd unit mcp-job-<id>) that keeps running independently of this call. For anything that can take longer than about 3 minutes (claude.ai aborts tool calls after 240 s). Returns the job id and, if it ends within wait_s, the result. Jobs register with mcp-guard and the change journal; output is kept for 48 h."""
     started = time.monotonic()
     reason = check_blocklist(command)
@@ -859,13 +918,16 @@ async def job_start(
 async def job_status(
     id: Annotated[str, Field(description="Job id from job_start or job_list")],
     wait_s: Annotated[int, Field(ge=0, le=200, description="Wait up to this long if the job is still running")] = 0,
-    offset: Annotated[int, Field(description="Output from this byte; negative = the last N bytes")] = -30000,
-    max_bytes: Annotated[int, Field(ge=1, le=120000)] = 30000,
-) -> Annotated[CallToolResult, JobResult]:
-    """State, exit code and output of a background job (by default the last 30 kB)."""
+    offset: Annotated[int, Field(description="Output from this byte; negative = the last N bytes")] = -4500,
+    max_bytes: Annotated[int, Field(ge=1, le=120000, description="Capped to the answer limit (MAX_OUTPUT_CHARS - 500)")] = 4500,
+) -> CallToolResult:
+    """State, exit code and output of a background job (by default the last ~4.5 kB; answers are limited, fetch older output with offset)."""
     started = time.monotonic()
     if not valid_job_id(id):
         return txt("Invalid job id.", True)
+    max_bytes = min(max_bytes, JOB_BYTES)
+    if offset < 0:
+        offset = max(offset, -JOB_BYTES)
     res = await job_wait(id, wait_s, offset, max_bytes)
     audit("job_status", id, 0, started)
     return res
@@ -899,7 +961,7 @@ async def stack_up(
     pull: Annotated[bool, Field(description="Pull images again (--pull always)")] = False,
     services: Annotated[list[str] | None, Field(description="Only these services; empty = all")] = None,
     wait_s: Annotated[int, Field(ge=0, le=200)] = 180,
-) -> Annotated[CallToolResult, JobResult]:
+) -> CallToolResult:
     """docker compose up -d with guard rails: 1) stack_check (duplicate Traefik names, network label, valid compose file), abort on errors; 2) save the current state (files and images, for stack_rollback); 3) up -d; 4) wait up to 90 s for running/healthy; 5) show new Traefik errors. Runs as a job; if it takes longer than wait_s, look with job_status."""
     if not valid_name(stack) or any(not valid_name(s) for s in (services or [])):
         return txt("Invalid stack or service name.", True)
@@ -977,29 +1039,29 @@ async def change_undo(
 # --- registration (which tools exist depends on the configuration) ---
 
 if HAS_AUDIT:
-    mcp.tool(annotations=ro("Audit log"))(audit_log)
+    tool(ro("Audit log"))(audit_log)
 if HAS_STACKS:
-    mcp.tool(annotations=ro("Stack status"))(stack_status)
+    tool(ro("Stack status"))(stack_status)
 if HEALTH:
-    mcp.tool(annotations=ro("Health check"))(health)
+    tool(ro("Health check"))(health)
 if ENABLE_WRITE_TOOLS:
-    mcp.tool(annotations=rw("Run shell command"))(run_command)
-    mcp.tool(annotations=rw("Write file"))(write_file)
-    mcp.tool(annotations=rw("Edit file"))(edit_file)
+    tool(rw("Run shell command"))(run_command)
+    tool(rw("Write file"))(write_file)
+    tool(rw("Edit file"))(edit_file)
     if HAS_STACKS:
-        mcp.tool(annotations=ro("Check stack"))(stack_check)
+        tool(ro("Check stack"))(stack_check)
 if HAS_JOBS:
-    mcp.tool(annotations=rw("Start background job"))(job_start)
-    mcp.tool(annotations=ro("Job status"))(job_status)
-    mcp.tool(annotations=ro("List jobs"))(job_list)
-    mcp.tool(annotations=rw("Stop job"))(job_kill)
+    tool(rw("Start background job"))(job_start)
+    tool(ro("Job status"))(job_status)
+    tool(ro("List jobs"))(job_list)
+    tool(rw("Stop job"))(job_kill)
     if HAS_STACKS:
-        mcp.tool(annotations=rw("Start or update stack"))(stack_up)
-        mcp.tool(annotations=rw("Roll back stack"))(stack_rollback)
+        tool(rw("Start or update stack"))(stack_up)
+        tool(rw("Roll back stack"))(stack_rollback)
 if HAS_JOURNAL:
-    mcp.tool(annotations=ro("List changes"))(changes_list)
-    mcp.tool(annotations=ro("Show change"))(change_show)
-    mcp.tool(annotations=rw("Undo change"))(change_undo)
+    tool(ro("List changes"))(changes_list)
+    tool(ro("Show change"))(change_show)
+    tool(rw("Undo change"))(change_undo)
 
 
 # --- Prompts (fixed procedures, using the house rules from MCP_RULES_FILE) ---
