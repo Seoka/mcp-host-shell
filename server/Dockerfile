@@ -1,5 +1,5 @@
 # Build from the repository root:  docker build -f server/Dockerfile .
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 ARG VERSION=0.0.0
 LABEL org.opencontainers.image.title="mcp-host-shell" \
