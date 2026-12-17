@@ -1,0 +1,107 @@
+# Releases and images, after a green CI run on a push:
+#  - main: if VERSION has no tag v<VERSION> yet -> multi-arch image (amd64, arm64) to
+#    ghcr.io/<owner>/mcp-host-shell:<X.Y.Z>, :<X.Y> and :latest, tag v<X.Y.Z>, GitHub release with
+#    the notes from RELEASE_NOTES.md and the host package mcp-host-shell-<X.Y.Z>.tar.gz + SHA256SUMS.
+#  - develop: image :develop (and :<X.Y.Z>-develop) for testing.
+# Only exactly the commit that was built green is released.
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release / image
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What to do
+        id: plan
+        run: |
+          set -eu
+          v="$(python3 tools/version.py get)"
+          image="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          if [ "$BRANCH" = main ]; then
+            python3 tools/version.py check-release
+            if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
+              echo "v$v is already released, nothing to do."
+              echo "do=none" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "do=release" >> "$GITHUB_OUTPUT"
+            echo "tags=$image:$v,$image:${v%.*},$image:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "do=develop" >> "$GITHUB_OUTPUT"
+            echo "tags=$image:develop,$image:$v" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-qemu-action@v4
+        if: steps.plan.outputs.do != 'none'
+      - uses: docker/setup-buildx-action@v4
+        if: steps.plan.outputs.do != 'none'
+      - uses: docker/login-action@v4
+        if: steps.plan.outputs.do != 'none'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push image
+        if: steps.plan.outputs.do != 'none'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ steps.plan.outputs.version }}
+          tags: ${{ steps.plan.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.event.workflow_run.head_sha }}
+            org.opencontainers.image.version=${{ steps.plan.outputs.version }}
+      - name: Host package and GitHub release
+        if: steps.plan.outputs.do == 'release'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          set -eu
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="mcp-host-shell-$V/" -o "dist/mcp-host-shell-$V.tar.gz" "$SHA"
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          python3 tools/version.py notes "$V" > dist/notes.md
+          {
+            echo
+            echo "### Container image"
+            echo
+            echo '```'
+            echo "docker pull ${{ steps.plan.outputs.image }}:$V"
+            echo '```'
+          } >> dist/notes.md
+          gh release create "v$V" --repo "$REPO" --target "$SHA" --title "mcp-host-shell $V" \
+            --notes-file dist/notes.md "dist/mcp-host-shell-$V.tar.gz" dist/SHA256SUMS

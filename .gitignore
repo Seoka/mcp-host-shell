@@ -5,3 +5,7 @@ __pycache__/
 *.pyc
 *.bak-*
 *.bak
+instructions.md
+dist/
+.coverage
+rules.md
