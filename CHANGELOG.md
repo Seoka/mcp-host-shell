@@ -3,6 +3,10 @@
 All notable changes. Versions follow [Semantic Versioning](https://semver.org/).
 Longer explanations per release: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## Unreleased
+
+- GitHub releases are always created as pre-releases.
+
 ## 0.1.0
 
 - Every tool answer is limited to `MAX_OUTPUT_CHARS` as a whole (new default 5,000 characters,

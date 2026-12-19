@@ -104,4 +104,4 @@ jobs:
             echo '```'
           } >> dist/notes.md
           gh release create "v$V" --repo "$REPO" --target "$SHA" --title "mcp-host-shell $V" \
-            --notes-file dist/notes.md "dist/mcp-host-shell-$V.tar.gz" dist/SHA256SUMS
+            --notes-file dist/notes.md --prerelease "dist/mcp-host-shell-$V.tar.gz" dist/SHA256SUMS
